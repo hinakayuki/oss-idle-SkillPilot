@@ -1,0 +1,139 @@
+name: Release SkillPilot
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "指定版本号（如 2.5.0 或 v2.5.0；留空则自动读取 addon.js 顶部版本号）"
+        required: false
+        default: ""
+      prerelease:
+        description: "标记为预发布版 (Pre-release)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify syntax, version consistency & safety rules
+        run: node scripts/verify.mjs
+
+      - name: Determine release version & trigger decision
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          ADDON_VER=$(node -e '
+            const fs = require("fs");
+            const m = fs.readFileSync("addon.js", "utf8").match(/^\/\/\s*SkillPilot\s+(\d+\.\d+\.\d+)/m);
+            if (!m) process.exit(1);
+            console.log(m[1]);
+          ')
+          echo "addon_version=$ADDON_VER" >> "$GITHUB_OUTPUT"
+
+          SHOULD_RELEASE="false"
+          TAG=""
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_VER="${INPUT_VERSION:-$ADDON_VER}"
+            CLEAN_VER="${RAW_VER#v}"
+            TAG="v${CLEAN_VER}"
+            SHOULD_RELEASE="true"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+            SHOULD_RELEASE="true"
+          else
+            TAG="v${ADDON_VER}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists — CI verification passed, skipping duplicate release."
+              SHOULD_RELEASE="false"
+            else
+              echo "Detected new version ${TAG} from addon.js — will auto-tag and publish release!"
+              SHOULD_RELEASE="true"
+            fi
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release artifacts
+        if: steps.meta.outputs.should_release == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          rm -rf dist stage
+          mkdir -p dist stage/SkillPilot
+          cp addon.js README.md .oss-idle.json stage/SkillPilot/
+          (cd stage && zip -r "../dist/SkillPilot-${TAG}.zip" SkillPilot)
+          cp "dist/SkillPilot-${TAG}.zip" dist/SkillPilot-latest.zip
+          cp addon.js dist/addon.js
+          (cd dist && sha256sum "SkillPilot-${TAG}.zip" SkillPilot-latest.zip addon.js > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Create git tag if missing
+        if: steps.meta.outputs.should_release == 'true' && github.ref_type != 'tag'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release SkillPilot ${TAG}"
+            git push origin "${TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease || false }}
+        run: |
+          PRE_FLAG=""
+          if [ "$PRERELEASE" = "true" ]; then
+            PRE_FLAG="--prerelease"
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/SkillPilot-${TAG}.zip" \
+              "dist/SkillPilot-latest.zip" \
+              "dist/addon.js" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/SkillPilot-${TAG}.zip" \
+              "dist/SkillPilot-latest.zip" \
+              "dist/addon.js" \
+              "dist/SHA256SUMS.txt" \
+              --title "SkillPilot ${TAG}" \
+              --generate-notes \
+              ${PRE_FLAG}
+          fi
