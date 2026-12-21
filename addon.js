@@ -1,4 +1,4 @@
-// SkillPilot 2.9.0 (7K Mania Exclusive · Targeted Acc/Focus Anti-Decay Peak Engine + UI De-Clutter + Sentinel + Gem Finder + HUD Pro)
+// SkillPilot 2.9.1 (7K Mania Exclusive · Zero-Stutter Gem Cache & Render Throttle + Targeted Acc/Focus Peak Engine + UI De-Clutter)
 // Upgrades:
 //  - 7K Mania Exclusive Architecture: permanently locks ruleset, SQLite score/XP joins, .osu 64MB cache, HUD & playlists to mania7k (zero 4K cross-pollution)
 //  - Targeted Acc & Focus Anti-Decay Peak Engine: models official played.js Focus zero-zone (t <= driftHoldMs), Accuracy 99.5% yt gate & HR x1.1 synergy,
@@ -2014,6 +2014,7 @@ async function saveChartsToIdb(records) {
 async function clearChartCacheIdb() {
 	chartCache.clear();
 	chartMetaIdx.clear();
+	gemMapEvalCache.clear();
 	chartCacheBytes = 0;
 	chartCacheVersion++;
 	try { localStorage.removeItem(CHART_CACHE_KEY); } catch { /* ignore */ }
@@ -2296,7 +2297,7 @@ async function runBackgroundChartBuild(targetKeys = 7, { onBatch, onDone } = {})
 	const dec = new TextDecoder("utf-8");
 	const capBytes = Math.max(16, ACTIVE_CACHE_CAP_MB) * 1024 * 1024;
 	let totalParsed = 0;
-	const BATCH = 12;
+	const BATCH = 10;
 	try {
 		for (let i = 0; i < todo.length; i += BATCH) {
 			if (chartBuildAborted) break;
@@ -2330,7 +2331,7 @@ async function runBackgroundChartBuild(targetKeys = 7, { onBatch, onDone } = {})
 				chartCacheVersion++;
 				onBatch?.(totalParsed, todo.length);
 			}
-			await sleep(90);
+			await sleep(140);
 		}
 	} finally {
 		chartBuildRunning = false;
@@ -2370,7 +2371,7 @@ function calibratePhysicalCaps(passStats) {
 }
 
 // Calibrated Time-Series HP-Bar & Pattern-Strain Simulator (exact sweep-line LN holds + self-calibrated ceilings + scoring-CF1ndKTv HP)
-function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null) {
+function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null, trialCount = 15) {
 	if (!chart || !Array.isArray(chart.slices) || !chart.slices.length) return null;
 	const r = clamp(Number(rate || 1), 0.5, 2.0);
 	const m = String(modsStr || "").toUpperCase();
@@ -2415,7 +2416,8 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null) {
 	const sliceDurSec = 2 / r;
 	const nSlices = chart.slices.length;
 
-	const TRIALS = 15;
+	const TRIALS = Math.max(3, Number(trialCount) || 15);
+	const midTrial = Math.floor(TRIALS / 2);
 	let passTrials = 0;
 	let minHpSum = 0;
 	let worstSliceIdx = 0;
@@ -2426,7 +2428,7 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null) {
 
 	for (let tr = 0; tr < TRIALS; tr++) {
 		// Stochastic run variance: 0.78x (lucky/flow run) .. 1.24x (choke/bad-RNG run)
-		const rngMult = 0.78 + (tr / (TRIALS - 1)) * 0.46;
+		const rngMult = 0.78 + (tr / Math.max(1, TRIALS - 1)) * 0.46;
 		let hp = 100;
 		let minHp = 100;
 		let staminaFatigue = 0;
@@ -2453,7 +2455,7 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null) {
 			// 5. Dense multi-key chord overload
 			const chOver = chart.chord3Pct > chordCap ? (chart.chord3Pct - chordCap) * (sliceNps / Math.max(14, speedCapNps)) * 0.75 : 0;
 
-			if (tr === 7) {
+			if (tr === midTrial) {
 				const candidates = [
 					[spOver, `峰值 ${(chart.peakNps1s * r).toFixed(1)} NPS 爆发`],
 					[staminaFatigue * 0.85, `耐力持续过载`],
@@ -2480,7 +2482,7 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null) {
 			hp = clamp(hp - expMiss * missHpLoss + expHits * hitHpGain, 0, 100);
 			if (hp < minHp) {
 				minHp = hp;
-				if (tr === 7 && hp < worstHpEver) {
+				if (tr === midTrial && hp < worstHpEver) {
 					worstHpEver = hp;
 					worstSliceIdx = i;
 				}
@@ -2629,9 +2631,13 @@ function predictPassAndAcc6D(feat, modsStr, passStats) {
 	let matchNote = "";
 
 	if (featureSamples.length >= 6) {
-		const scored = [];
-		for (const s of featureSamples) {
+		// Zero-sort O(N) bounded top-16 neighbor tracker (avoids allocating & sorting 1,500 objects per rate!)
+		const top = [];
+		let minW = 1e-4;
+		for (let idx = 0; idx < featureSamples.length; idx++) {
+			const s = featureSamples[idx];
 			const dSr = (s.effSr - feat.effSr) / 0.65;
+			if (dSr > 3.2 || dSr < -3.2) continue; // exp(-2.4 * 10.24 / 2) < 5e-6
 			const dNps = (s.effNps - feat.effNps) / 2.8;
 			const dLn = (s.lnRatio - feat.lnRatio) / 0.22;
 			const dBpm = (s.effBpm - feat.effBpm) / 55;
@@ -2639,10 +2645,20 @@ function predictPassAndAcc6D(feat, modsStr, passStats) {
 			const dHr = (s.hr - feat.hr) / 0.7;
 			const d2 = dSr * dSr * 2.4 + dNps * dNps * 1.8 + dLn * dLn * 1.8 + dBpm * dBpm * 0.5 + dDur * dDur * 0.4 + dHr * dHr * 1.4;
 			const w = Math.exp(-d2 / 2) * (s.recencyWeight || 1);
-			if (w > 1e-4) scored.push({ s, w, d2 });
+			if (w <= minW) continue;
+			let pos = top.length;
+			if (pos < 16) {
+				top.push(null);
+			} else {
+				pos = 15;
+			}
+			while (pos > 0 && top[pos - 1].w < w) {
+				top[pos] = top[pos - 1];
+				pos--;
+			}
+			top[pos] = { s, w, d2 };
+			if (top.length === 16) minW = top[15].w;
 		}
-		scored.sort((a, b) => b.w - a.w);
-		const top = scored.slice(0, 16);
 		const wSum = top.reduce((a, x) => a + x.w, 0);
 		const closeCnt = top.filter((x) => x.d2 <= 6.5).length;
 
@@ -2724,8 +2740,8 @@ function lengthMultiplier(effSec) {
 	return +(1 + 2 * Math.pow((effSec - 120) / 180, 1.8)).toFixed(2);
 }
 
-// Skill-aware safe initial rate recommender for brand-new 7K/4K maps (uses 6D physics + local .osu HP-bar simulator when cached!)
-function recommendNewMapRate(mapInfo, passStats) {
+// Skill-aware safe initial rate recommender for brand-new 7K maps (supports fast=true 5-rate targeted probe for full-library Gem Mining!)
+function recommendNewMapRate(mapInfo, passStats, { fast = false } = {}) {
 	const d = normalizeDurSec(mapInfo.dur) || 150;
 	const baseSr = Number(mapInfo.sr || 0);
 	const chart = mapInfo.bid ? chartCache.get(Number(mapInfo.bid)) : null;
@@ -2733,8 +2749,22 @@ function recommendNewMapRate(mapInfo, passStats) {
 	const isLnHeavy = lnRatio >= 0.35;
 	const charSkills = passStats?.charSkills || null;
 	const empCaps = passStats?.empCaps || null;
-	const rates = [];
-	for (let r = 0.5; r <= 1.501; r += 0.05) rates.push(Math.round(r * 100) / 100);
+	const safeAnchor = Number(passStats?.safeSr || 0);
+	let rates;
+	if (fast) {
+		const rCenter = (safeAnchor > 0 && baseSr > 0)
+			? clamp(Math.round(Math.pow((safeAnchor * 0.90) / baseSr, 1 / 0.85) * 20) / 20, 0.55, 1.45)
+			: 1.0;
+		const rSet = new Set();
+		for (const cand of [rCenter - 0.15, rCenter - 0.05, rCenter, rCenter + 0.05, rCenter + 0.15, 1.0]) {
+			rSet.add(Math.round(clamp(cand, 0.50, 1.50) * 20) / 20);
+		}
+		rates = [...rSet].sort((a, b) => a - b);
+	} else {
+		rates = [];
+		for (let r = 0.5; r <= 1.501; r += 0.05) rates.push(Math.round(r * 100) / 100);
+	}
+	const simTrials = fast ? 5 : 15;
 
 	let best = null;
 	let bestScore = -1e9;
@@ -2758,7 +2788,7 @@ function recommendNewMapRate(mapInfo, passStats) {
 		// Upgrade with real .osu HP-bar & pattern-strain simulation when cached in SkillPilotChartCacheDB!
 		let physSim = null;
 		if (chart) {
-			physSim = simulateChartPass(chart, rate, "", charSkills, empCaps);
+			physSim = simulateChartPass(chart, rate, "", charSkills, empCaps, simTrials);
 			if (physSim) {
 				const simP = Number.isFinite(Number(physSim.passProb))
 					? Number(physSim.passProb)
@@ -2791,7 +2821,6 @@ function recommendNewMapRate(mapInfo, passStats) {
 		const overLongPenalty = effSec > 340 ? (effSec - 340) / 160 : 0;
 		const extremeSpeedPenalty = rate > 1.25 ? (rate - 1.25) * 2.5 : 0;
 		// Prevent absurd 0.50x slowdown recommendations on maps well within the player's safeSr comfort zone!
-		const safeAnchor = Number(passStats?.safeSr || 0);
 		const targetComfortSr = safeAnchor > 0 ? safeAnchor * 0.90 : 0;
 		const underSrPenalty = (targetComfortSr > 0 && feat.effSr < targetComfortSr)
 			? Math.pow(targetComfortSr - feat.effSr, 1.35) * 8.5
@@ -2835,6 +2864,8 @@ function recommendNewMapRate(mapInfo, passStats) {
 	};
 }
 
+const gemMapEvalCache = new Map();
+
 function buildUnplayedGemPool(data, maxPlayCap = 5) {
 	if (!data) return { rawEntries: [], candidates: [], maxPlayCap };
 	const ruleset = "mania7k";
@@ -2844,6 +2875,8 @@ function buildUnplayedGemPool(data, maxPlayCap = 5) {
 	const focusEff = spGetFocusEffLevel(ruleset, data.skillDetails);
 	const focusDrift = focusEff != null ? spFocusDriftModel(focusEff) : null;
 	const safeSr = Number(data.passStats?.safeSr || 0);
+	const safeKey = Math.round(safeSr * 50);
+	const capKey = Math.round(Number(data.passStats?.empCaps?.empPeakNps || 0) * 5);
 
 	const rawEntries = [];
 	const candidates = [];
@@ -2858,14 +2891,22 @@ function buildUnplayedGemPool(data, maxPlayCap = 5) {
 
 		const dur = normalizeDurSec(meta.dur || chart.durSec || 150) || 150;
 		const sr = Number(meta.sr || 0);
-		const rec = recommendNewMapRate({
-			bid,
-			dur,
-			sr,
-			lnRatio: Number(chart.lnRatio ?? meta.lnRatio ?? 0),
-			objects: Number(chart.totalObjs ?? meta.objects ?? 0),
-			bpm: Number(meta.bpm || 0),
-		}, data.passStats);
+		let rec;
+		const hit = gemMapEvalCache.get(bid);
+		if (hit && hit.chart === chart && hit.sr === sr && hit.dur === dur && hit.safeKey === safeKey && hit.capKey === capKey) {
+			rec = hit.rec;
+		} else {
+			rec = recommendNewMapRate({
+				bid,
+				dur,
+				sr,
+				lnRatio: Number(chart.lnRatio ?? meta.lnRatio ?? 0),
+				objects: Number(chart.totalObjs ?? meta.objects ?? 0),
+				bpm: Number(meta.bpm || 0),
+			}, data.passStats, { fast: true });
+			if (gemMapEvalCache.size > 4500) gemMapEvalCache.clear();
+			gemMapEvalCache.set(bid, { chart, sr, dur, safeKey, capKey, rec });
+		}
 
 		const passRatePct = Number(rec.pred?.passRatePct ?? 0);
 		if (rec.pred?.status === "fail") continue;
@@ -7944,7 +7985,7 @@ function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) 
 	const gemPool = React.useMemo(() => {
 		if (!isGemsView || !data) return null;
 		return buildUnplayedGemPool(data, 5);
-	}, [isGemsView, data, chartVersion]);
+	}, [isGemsView, data?.passStats, data?.playedBidCounts, data?.skillDetails, chartVersion]);
 
 	const gemsRes = React.useMemo(() => {
 		if (!isGemsView) return { items: [], totalUnplayed: 0, totalModeled: 0 };
@@ -8317,15 +8358,6 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 		? timelinePoints[hoverDayIdx]
 		: timelinePoints[timelinePoints.length - 1] || null;
 
-	const maxBarXp = Math.max(1, ...sessionChart.bars.map((b) => Number(b.totalXp || 0)));
-	const maxDayXp = Math.max(1, ...timelinePoints.map((d) => Number(d.totalXp || 0)));
-	const ppVals = timelinePoints.map((d) => d.pp).filter((v) => v > 0);
-	const accVals = timelinePoints.map((d) => d.avgAcc).filter((v) => v > 0);
-	const usePpLine = ppVals.length >= 2;
-	const lineMin = usePpLine ? Math.min(...ppVals) * 0.985 : (accVals.length ? Math.max(70, Math.min(...accVals) - 1.5) : 85);
-	const lineMax = usePpLine ? Math.max(...ppVals) * 1.015 : (accVals.length ? Math.min(100, Math.max(...accVals) + 1) : 100);
-	const lineSpan = Math.max(0.5, lineMax - lineMin);
-
 	const svgW = 760;
 	const svgH = 166;
 	const padX = 12;
@@ -8333,16 +8365,27 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 	const innerW = svgW - padX * 2;
 	const innerH = svgH - padY * 2;
 
-	const timelinePolyline = timelinePoints
-		.map((pt, i) => {
-			const val = usePpLine ? pt.pp : pt.avgAcc;
-			if (!(val > 0)) return null;
-			const x = padX + (timelinePoints.length <= 1 ? innerW / 2 : (i / (timelinePoints.length - 1)) * innerW);
-			const y = padY + innerH - clamp((val - lineMin) / lineSpan, 0, 1) * innerH;
-			return `${x.toFixed(1)},${y.toFixed(1)}`;
-		})
-		.filter(Boolean)
-		.join(" ");
+	const { maxBarXp, maxDayXp, usePpLine, lineMin, lineSpan, timelinePolyline } = React.useMemo(() => {
+		const mBar = Math.max(1, ...sessionChart.bars.map((b) => Number(b.totalXp || 0)));
+		const mDay = Math.max(1, ...timelinePoints.map((d) => Number(d.totalXp || 0)));
+		const pVals = timelinePoints.map((d) => d.pp).filter((v) => v > 0);
+		const aVals = timelinePoints.map((d) => d.avgAcc).filter((v) => v > 0);
+		const isPp = pVals.length >= 2;
+		const lMin = isPp ? Math.min(...pVals) * 0.985 : (aVals.length ? Math.max(70, Math.min(...aVals) - 1.5) : 85);
+		const lMax = isPp ? Math.max(...pVals) * 1.015 : (aVals.length ? Math.min(100, Math.max(...aVals) + 1) : 100);
+		const lSpan = Math.max(0.5, lMax - lMin);
+		const poly = timelinePoints
+			.map((pt, i) => {
+				const val = isPp ? pt.pp : pt.avgAcc;
+				if (!(val > 0)) return null;
+				const x = padX + (timelinePoints.length <= 1 ? innerW / 2 : (i / (timelinePoints.length - 1)) * innerW);
+				const y = padY + innerH - clamp((val - lMin) / lSpan, 0, 1) * innerH;
+				return `${x.toFixed(1)},${y.toFixed(1)}`;
+			})
+			.filter(Boolean)
+			.join(" ");
+		return { maxBarXp: mBar, maxDayXp: mDay, usePpLine: isPp, lineMin: lMin, lineSpan: lSpan, timelinePolyline: poly };
+	}, [sessionChart.bars, timelinePoints]);
 
 	return h(
 		"div",
@@ -8466,7 +8509,7 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 											strokeWidth: isHot ? 1.4 : 0.8,
 											opacity: hoverBarIdx >= 0 && !isHot ? 0.52 : 1,
 											style: { cursor: "pointer" },
-											onMouseEnter: () => setHoverBarIdx(i),
+											onMouseEnter: () => setHoverBarIdx((prev) => (prev === i ? prev : i)),
 										});
 									}),
 								),
@@ -8517,7 +8560,7 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 												rx: 2,
 												fill: isHot ? "rgba(255,64,137,0.72)" : "rgba(255,64,137,0.34)",
 												style: { cursor: "pointer" },
-												onMouseEnter: () => setHoverDayIdx(i),
+												onMouseEnter: () => setHoverDayIdx((prev) => (prev === i ? prev : i)),
 											});
 										}),
 										timelinePolyline &&
@@ -8543,7 +8586,7 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 												stroke: "#0d0d12",
 												strokeWidth: 1.2,
 												style: { cursor: "pointer" },
-												onMouseEnter: () => setHoverDayIdx(i),
+												onMouseEnter: () => setHoverDayIdx((prev) => (prev === i ? prev : i)),
 											});
 										}),
 									),
@@ -8927,7 +8970,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h("span", { className: "brand-pip" }),
 				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.9.0"),
+				h("span", { className: "badge badge-new" }, "v2.9.1"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -11289,9 +11332,13 @@ function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpda
 							fcPp,
 						};
 						lastSnapLiveRef.current = snap;
-						setLiveJudge(snap);
+						setLiveJudge((prev) => (
+							prev && prev.bid === snap.bid && prev.judged === snap.judged && prev.maxCombo === snap.maxCombo
+								? prev
+								: snap
+						));
 					} else {
-						setLiveJudge(null);
+						setLiveJudge((prev) => (prev === null ? null : null));
 					}
 				}
 				if (showNP) {
@@ -11306,25 +11353,35 @@ function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpda
 							const mods = normalizeMods(Array.isArray(play.mods) ? play.mods.join(",") : String(play.mods || ""), false);
 							const totalMs = Math.max(1000, play.endsAt - play.startedAt);
 							const leftMs = Math.max(0, play.endsAt - now);
-							const pct = clamp(((totalMs - leftMs) / totalMs) * 100, 0, 100);
+							const leftSec = Math.ceil(leftMs / 1000);
+							const pct = Math.round(clamp(((totalMs - leftMs) / totalMs) * 100, 0, 100) * 5) / 5;
 							const pred = refreshCfg?.hudShowPassBadge ? predictLivePlay(host) : null;
-							setNowPlaySnap({
-								active: true,
-								bid,
-								title: meta?.title || play.title || `Beatmap #${bid}`,
-								version: meta?.version || "",
-								sr: meta?.sr ? calcEffSr(meta.sr, rate, mods) : 0,
-								rate,
-								mods,
-								leftSec: Math.ceil(leftMs / 1000),
-								pct,
-								pred,
+							setNowPlaySnap((prev) => {
+								if (
+									prev && prev.active && prev.bid === bid && prev.leftSec === leftSec &&
+									prev.pct === pct && prev.rate === rate && prev.mods === mods &&
+									(prev.pred?.status || "") === (pred?.status || "")
+								) {
+									return prev;
+								}
+								return {
+									active: true,
+									bid,
+									title: meta?.title || play.title || `Beatmap #${bid}`,
+									version: meta?.version || "",
+									sr: meta?.sr ? calcEffSr(meta.sr, rate, mods) : 0,
+									rate,
+									mods,
+									leftSec,
+									pct,
+									pred,
+								};
 							});
 						} else {
-							setNowPlaySnap({ active: false });
+							setNowPlaySnap((prev) => (prev && !prev.active ? prev : { active: false }));
 						}
 					} catch {
-						setNowPlaySnap({ active: false });
+						setNowPlaySnap((prev) => (prev && !prev.active ? prev : { active: false }));
 					}
 				}
 				timer = setTimeout(tick, onPlayScreen ? 250 : 600);
@@ -12857,6 +12914,8 @@ export const mount = (meta, host) => {
 	let refreshCfg = loadPrefs();
 	let hudPosVer = 0;
 	let launcherPosVer = 0;
+	let chartUiVersion = 0;
+	let lastChartBatchRenderAt = 0;
 	ACTIVE_CACHE_CAP_MB = clamp(Number(refreshCfg.cacheCapMb || 64), 16, 256);
 	let chartBuildTimer = null;
 	const anyHudActive = () => !refreshCfg.hudMasterHide && Boolean(refreshCfg.hudJudgements || refreshCfg.hudNowPlaying || refreshCfg.hudNextLevel || refreshCfg.hudThermalPace);
@@ -12867,9 +12926,16 @@ export const mount = (meta, host) => {
 	const startChartBuild = () => {
 		runBackgroundChartBuild(7, {
 			onBatch: () => {
-				if (open) render();
+				// Strictly throttle background .osu build UI updates (>=3.5s) to prevent re-render storms in Monitoring/Push tabs!
+				const nowTs = Date.now();
+				if (open && nowTs - lastChartBatchRenderAt >= 3500) {
+					lastChartBatchRenderAt = nowTs;
+					chartUiVersion = chartCacheVersion;
+					render();
+				}
 			},
 			onDone: (parsed) => {
+				chartUiVersion = chartCacheVersion;
 				if (parsed > 0 && data?.passStats) {
 					data = { ...data, passStats: { ...data.passStats, empCaps: calibratePhysicalCaps(data.passStats) } };
 				}
@@ -12905,7 +12971,7 @@ export const mount = (meta, host) => {
 		root.render(h(App, {
 			open, initialTab, launcher, data, host: host7k, liveWarmup, loading, error, refreshCfg,
 			hudPosVer, launcherPosVer,
-			chartVersion: chartCacheVersion,
+			chartVersion: chartUiVersion,
 			chartStats,
 			offlineHistory, toastSummary, actionNotice, sentinelAlert, showGuide,
 			onUpdateRefreshCfg: updateRefreshCfg,
@@ -12916,6 +12982,7 @@ export const mount = (meta, host) => {
 			onClearCharts: async () => {
 				chartBuildAborted = true;
 				await clearChartCacheIdb();
+				chartUiVersion = chartCacheVersion;
 				if (open) render();
 			},
 			onResetHudPos: () => {
@@ -13162,13 +13229,15 @@ export const mount = (meta, host) => {
 				const liveGen = host?.state?.current?.()?.genetics || snap.genetics || null;
 				const warmGenes = liveGen ? spExtractWarmGenes(liveGen) : (data?.warmProfile?.warmGenes || {});
 				const staminaUpgrades = Number(snap.skills?.stamina?.upgrades ?? data?.skillDetails?.stamina?.upgrades ?? data?.warmProfile?.staminaUpgrades ?? 0);
-				const shape = spWarmShape(staminaUpgrades, warmGenes);
+				const shape = data?.warmProfile?.shape || spWarmShape(staminaUpgrades, warmGenes);
 				const nextWarmup = { ...snap.warmup };
 				if (nextWarmup.live && !(nextWarmup.minutes > 0) && nextWarmup.bar > 0) {
 					nextWarmup.minutes = shape.minutesAtBar(nextWarmup.bar);
 				}
+				const barChanged = !liveWarmup || Math.abs((liveWarmup.bar ?? -1) - (nextWarmup.bar ?? -1)) >= 0.004;
 				liveWarmup = nextWarmup;
-				if (data) {
+				// Do NOT shallow-clone `data` on routine play-start warmup polls — preserves all heavy useMemo caches while panel is open!
+				if (data && force) {
 					data = {
 						...data,
 						liveProfile: snap,
@@ -13176,7 +13245,7 @@ export const mount = (meta, host) => {
 						warmProfile: { staminaUpgrades, warmGenes, shape },
 					};
 				}
-				if (open) render();
+				if (open && (force || barChanged)) render();
 			}
 		} catch {
 			// ignore when offline
@@ -13206,8 +13275,9 @@ export const mount = (meta, host) => {
 			const pl = st?.play;
 			const pKey = pl ? `${pl.beatmapId}:${pl.startedAt}:${pl.endsAt}` : "";
 			if (pKey !== lastPlayKey) {
+				const isNewPlayStart = Boolean(pKey);
 				lastPlayKey = pKey;
-				if (open && data && isClient7k) {
+				if (isNewPlayStart && open && data && isClient7k) {
 					syncWarmupLive(false);
 				}
 			}
@@ -13298,6 +13368,7 @@ export const mount = (meta, host) => {
 	render();
 	// Hydrate dedicated IndexedDB .osu physics cache on startup, then kick off non-blocking background builder!
 	loadChartCacheFromIdb().then(() => {
+		chartUiVersion = chartCacheVersion;
 		if (open) render();
 		chartBuildTimer = setTimeout(async () => {
 			try {
@@ -13312,7 +13383,7 @@ export const mount = (meta, host) => {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v2.9.0 ready — 7K Mania Exclusive · Targeted Acc/Focus Peak Engine + Sentinel + Gem Finder + HUD Pro (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v2.9.1 ready — 7K Mania Exclusive · Zero-Stutter Gem Cache + Targeted Acc/Focus Peak Engine (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {
