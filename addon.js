@@ -1,11 +1,9 @@
-// SkillPilot 2.5.0 (Prestige Advisor + Focus Long-Song Drift Guard + Dynamic Et Weak-Skill ROI + Full Thermal Suite + Updated Guide)
+// SkillPilot 2.9.0 (7K Mania Exclusive · Targeted Acc/Focus Anti-Decay Peak Engine + UI De-Clutter + Sentinel + Gem Finder + HUD Pro)
 // Upgrades:
-//  - Official Et (90/110 inflection) & Focus driftHoldMs (25s..165s) formulas from played-BDxC3pV0.js
-//  - Skills tab: Prestige Risk/Reward Advisor (warns before resetting non-immune accuracy foundations like Focus) + Et slope badges + 1-line Acc Bottleneck Diagnosis
-//  - PassCheck & BP Push: penalizes & flags songs exceeding current Focus driftHoldSec, surfacing short high-ROI push maps automatically
-//  - Peak Planner: dynamic "短板攻坚" ROI preset computed from live effectiveLevel x Et slope x accuracy weight (works in 7K & 4K)
-//  - Refreshed GuideModal (v2.5.0) covering all 8 workspaces, anti-cold Peak loop, thermal ETA, Prestige Advisor & drift guard
-//  - Strictly preserves Carbon's v2.0.0 Native Tactical Console UI/UX & zero AST violations.
+//  - 7K Mania Exclusive Architecture: permanently locks ruleset, SQLite score/XP joins, .osu 64MB cache, HUD & playlists to mania7k (zero 4K cross-pollution)
+//  - Targeted Acc & Focus Anti-Decay Peak Engine: models official played.js Focus zero-zone (t <= driftHoldMs), Accuracy 99.5% yt gate & HR x1.1 synergy,
+//    24h c24 remaining-quota deduction, tail-zero cliff quarantine, high-belly Peak warmth lock (100% fR), and Phase-2 immune co-farm anti-loop padding
+//  - Module B UI Visual De-Cluttering: progressive-disclosure Planner cap drawer, single-row Skills ETA toolbar, symmetric 5x2 7K Genetics Ring grid & balanced Settings cards
 
 const OVERLAY_ID = "addon-skillpilot";
 const HOTKEY = { key: "k", code: "KeyK", ctrl: true, shift: true };
@@ -14,15 +12,30 @@ const CHART_CACHE_KEY = "skillpilot:chart-physics:v2";
 const CHART_IDB_NAME = "SkillPilotChartCacheDB";
 const CHART_IDB_STORE = "charts";
 const LAUNCHER_POS_KEY = "skillpilot:launcher-pos:v1";
+const HUD_POS_KEY = "skillpilot:hud-pos:v1";
+const HUD_COLLAPSED_KEY = "skillpilot:hud-collapsed:v1";
+const HUD_CARD_IDS = ["judgements", "nowPlaying", "nextLevel", "thermalPace"];
 const GUIDE_SEEN_KEY = "skillpilot:guide-seen:v1";
 const KNOWN_MAPS_KEY = "skillpilot:known-maps:v1";
 const SESSION_CLOCK_KEY = "skillpilot:session-clock:v1";
 const OFFLINE_HISTORY_KEY = "skillpilot:offline-history:v1";
 const PL_BACKUPS_KEY = "skillpilot:pl-backups:v1";
+const SENTINEL_SEEN_KEY = "skillpilot:sentinel-seen:v1";
+const PROGRESS_SNAP_KEY = "skillpilot:progress-snap:v1";
 const PREFS_KEY = "skillpilot:prefs:v1";
 const SHARE_PREFIX = "SPPL1:";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MIN_OFFLINE_GAP_MS = 60 * 1000; // >= 60s closed counts as an offline session
+const HUD_JUDGEMENTS = ["DIVINE", "MARVELOUS", "PERFECT", "GREAT", "GOOD", "BAD", "MISS"];
+const HUD_JUDGE_COLORS = {
+	DIVINE: "#a8f0ff",
+	MARVELOUS: "#ffe88a",
+	PERFECT: "#ffd24a",
+	GREAT: "#6fe07a",
+	GOOD: "#4aa6ff",
+	BAD: "#c084fc",
+	MISS: "#ff5a72",
+};
 
 const SKILLS_7K = [
 	"accuracy", "speed", "stamina", "jacks", "independence",
@@ -188,26 +201,99 @@ function upsertOfflineHistory(record) {
 	return trimmed;
 }
 
-function loadPrefs() {
-	const defaults = {
-		onPlayEnd: true,
-		watchMaps: true,
-		intervalSec: 0,
-		offlinePopup: true,
-		popupPos: "top-right", // "top-right" | "center"
-		cacheCapMb: 64, // Default 64MB dedicated .osu physics cache (restart-effective)
+const DEFAULT_PREFS = {
+	onPlayEnd: true,
+	watchMaps: true,
+	intervalSec: 0,
+	offlinePopup: true,
+	popupPos: "top-right", // "top-right" | "center"
+	cacheCapMb: 64, // Default 64MB dedicated .osu physics cache (restart-effective)
+	showLauncher: true,
+	// 4 independent floating HUD overlay cards (Thermal Pace optional, default OFF)
+	hudMasterHide: false,
+	hudJudgements: true,
+	hudNowPlaying: true,
+	hudNextLevel: true,
+	hudThermalPace: false,
+	hudSnap: true,
+	hudOpacity: 92, // 55..100 (%)
+	hudScale: 100, // 85 | 95 | 100 | 110 (%)
+	hudLocked: false,
+	hudHideInPanel: true,
+	hudShowMapa: true,
+	hudShowPassBadge: true,
+	hudNextMode: "next", // "next" | "prestige"
+	hudNextCount: 3, // 3 | 4 | 5
+	// Default Peak Planner parameters
+	defaultPlanHours: 12, // 4 | 8 | 12 | 24
+	defaultKeepPeak: true,
+	defaultAutoRT: true,
+	defaultMaxNonImm: 6, // 3 | 6 | 8
+	defaultMaxImm: 10, // 5 | 10 | 15 | 20
+	// Idle Sentinel Alerts (low-noise milestone & fatigue monitor)
+	sentinelEnabled: true,
+	sentinelFatigue: true,
+	sentinelFailStreak: true,
+	sentinelPrestige: false,
+	sentinelGene: false,
+};
+
+function normalizePrefs(parsed) {
+	if (!parsed || typeof parsed !== "object") return { ...DEFAULT_PREFS };
+	const cap = clamp(Number(parsed.cacheCapMb || 64), 16, 256);
+	const hudOpacity = clamp(Number(parsed.hudOpacity ?? 92), 55, 100);
+	const hudScale = [85, 95, 100, 110].includes(Number(parsed.hudScale)) ? Number(parsed.hudScale) : 100;
+	const hudNextCount = [3, 4, 5].includes(Number(parsed.hudNextCount)) ? Number(parsed.hudNextCount) : 3;
+	const hudNextMode = parsed.hudNextMode === "prestige" ? "prestige" : "next";
+	const defaultPlanHours = [4, 8, 12, 24].includes(Number(parsed.defaultPlanHours)) ? Number(parsed.defaultPlanHours) : 12;
+	const defaultMaxNonImm = [3, 6, 8].includes(Number(parsed.defaultMaxNonImm)) ? Number(parsed.defaultMaxNonImm) : 6;
+	const defaultMaxImm = [5, 10, 15, 20].includes(Number(parsed.defaultMaxImm)) ? Number(parsed.defaultMaxImm) : 10;
+	const intervalSec = [0, 60, 300, 900].includes(Number(parsed.intervalSec)) ? Number(parsed.intervalSec) : 0;
+	const popupPos = parsed.popupPos === "center" ? "center" : "top-right";
+	return {
+		...DEFAULT_PREFS,
+		onPlayEnd: parsed.onPlayEnd !== false,
+		watchMaps: parsed.watchMaps !== false,
+		intervalSec,
+		offlinePopup: parsed.offlinePopup !== false,
+		popupPos,
+		cacheCapMb: cap,
+		showLauncher: parsed.showLauncher !== false,
+		hudMasterHide: Boolean(parsed.hudMasterHide),
+		hudJudgements: parsed.hudJudgements !== false,
+		hudNowPlaying: parsed.hudNowPlaying !== false,
+		hudNextLevel: parsed.hudNextLevel !== false,
+		hudThermalPace: Boolean(parsed.hudThermalPace),
+		hudSnap: parsed.hudSnap !== false,
+		hudOpacity,
+		hudScale,
+		hudLocked: Boolean(parsed.hudLocked),
+		hudHideInPanel: parsed.hudHideInPanel !== false,
+		hudShowMapa: parsed.hudShowMapa !== false,
+		hudShowPassBadge: parsed.hudShowPassBadge !== false,
+		hudNextMode,
+		hudNextCount,
+		defaultPlanHours,
+		defaultKeepPeak: parsed.defaultKeepPeak !== false,
+		defaultAutoRT: parsed.defaultAutoRT !== false,
+		defaultMaxNonImm,
+		defaultMaxImm,
+		sentinelEnabled: parsed.sentinelEnabled !== false,
+		sentinelFatigue: parsed.sentinelFatigue !== false,
+		sentinelFailStreak: parsed.sentinelFailStreak !== false,
+		sentinelPrestige: Boolean(parsed.sentinelPrestige),
+		sentinelGene: Boolean(parsed.sentinelGene),
 	};
+}
+
+function loadPrefs() {
 	try {
 		const raw = localStorage.getItem(PREFS_KEY);
-		if (raw) {
-			const parsed = JSON.parse(raw);
-			const cap = clamp(Number(parsed?.cacheCapMb || 64), 16, 256);
-			return { ...defaults, ...parsed, cacheCapMb: cap };
-		}
+		if (raw) return normalizePrefs(JSON.parse(raw));
 	} catch {
 		// ignore
 	}
-	return defaults;
+	return { ...DEFAULT_PREFS };
 }
 
 function savePrefs(prefs) {
@@ -216,6 +302,341 @@ function savePrefs(prefs) {
 	} catch {
 		// ignore
 	}
+}
+
+function defaultHudPositions() {
+	const w = typeof window !== "undefined" ? (window.innerWidth || 1280) : 1280;
+	const x = Math.max(14, w - 254);
+	return {
+		judgements: { x, y: 54 },
+		nowPlaying: { x, y: 336 },
+		nextLevel: { x, y: 452 },
+		thermalPace: { x, y: 568 },
+	};
+}
+
+function loadHudPositions() {
+	const defs = defaultHudPositions();
+	try {
+		const raw = localStorage.getItem(HUD_POS_KEY);
+		if (!raw) return defs;
+		const parsed = JSON.parse(raw);
+		const out = { ...defs };
+		for (const k of HUD_CARD_IDS) {
+			if (parsed?.[k] && Number.isFinite(Number(parsed[k].x)) && Number.isFinite(Number(parsed[k].y))) {
+				out[k] = { x: clamp(Math.round(Number(parsed[k].x)), -100, 10000), y: clamp(Math.round(Number(parsed[k].y)), -100, 10000) };
+			}
+		}
+		return out;
+	} catch {
+		return defs;
+	}
+}
+
+function saveHudPositions(posMap) {
+	try {
+		localStorage.setItem(HUD_POS_KEY, JSON.stringify(posMap));
+	} catch {
+		// ignore
+	}
+}
+
+function loadHudCollapsed() {
+	const out = { judgements: false, nowPlaying: false, nextLevel: false, thermalPace: false };
+	try {
+		const raw = localStorage.getItem(HUD_COLLAPSED_KEY);
+		if (!raw) return out;
+		const parsed = JSON.parse(raw);
+		for (const k of HUD_CARD_IDS) {
+			out[k] = Boolean(parsed?.[k]);
+		}
+	} catch {
+		// ignore
+	}
+	return out;
+}
+
+function saveHudCollapsed(map) {
+	try {
+		const out = {};
+		for (const k of HUD_CARD_IDS) out[k] = Boolean(map?.[k]);
+		localStorage.setItem(HUD_COLLAPSED_KEY, JSON.stringify(out));
+	} catch {
+		// ignore
+	}
+}
+
+function resetHudPositionsStorage() {
+	try {
+		localStorage.removeItem(HUD_POS_KEY);
+		localStorage.removeItem(HUD_COLLAPSED_KEY);
+	} catch {
+		// ignore
+	}
+	return defaultHudPositions();
+}
+
+function snapHudPosition(id, rawX, rawY, allPositions = {}, cardMetrics = {}, winW = 1280, winH = 720, scale = 1, threshold = 10) {
+	const sc = clamp(Number(scale || 1), 0.75, 1.3);
+	const myMetric = cardMetrics?.[id] || {};
+	const myW = Math.max(140, Math.round(Number(myMetric.w || 236 * sc)));
+	const myH = Math.max(28, Math.round(Number(myMetric.h || 100 * sc)));
+	const maxX = Math.max(6, winW - myW - 6);
+	const maxY = Math.max(6, winH - Math.min(myH, 56));
+	let x = clamp(Math.round(rawX), 6, maxX);
+	let y = clamp(Math.round(rawY), 6, maxY);
+	const margin = 12;
+	const gap = 8;
+
+	const xTargets = [margin, Math.max(6, winW - myW - margin)];
+	const yTargets = [margin, Math.max(6, winH - myH - margin)];
+
+	for (const otherId of HUD_CARD_IDS) {
+		if (otherId === id) continue;
+		const om = cardMetrics?.[otherId];
+		if (!om || !om.visible) continue;
+		const op = allPositions?.[otherId];
+		if (!op || !Number.isFinite(Number(op.x)) || !Number.isFinite(Number(op.y))) continue;
+		const ox = Math.round(Number(op.x));
+		const oy = Math.round(Number(op.y));
+		const ow = Math.max(140, Math.round(Number(om.w || 236 * sc)));
+		const oh = Math.max(28, Math.round(Number(om.h || 100 * sc)));
+		xTargets.push(ox, ox + ow - myW, ox + ow + gap, ox - myW - gap);
+		yTargets.push(oy, oy + oh - myH, oy + oh + gap, oy - myH - gap);
+	}
+
+	let bestDx = threshold + 1;
+	let snappedX = false;
+	for (const tx of xTargets) {
+		const clampedTx = clamp(Math.round(tx), 6, maxX);
+		const d = Math.abs(x - clampedTx);
+		if (d <= threshold && d < bestDx) {
+			bestDx = d;
+			x = clampedTx;
+			snappedX = true;
+		}
+	}
+
+	let bestDy = threshold + 1;
+	let snappedY = false;
+	for (const ty of yTargets) {
+		const clampedTy = clamp(Math.round(ty), 6, maxY);
+		const d = Math.abs(y - clampedTy);
+		if (d <= threshold && d < bestDy) {
+			bestDy = d;
+			y = clampedTy;
+			snappedY = true;
+		}
+	}
+
+	return { x, y, snappedX, snappedY };
+}
+
+function loadSentinelSeen() {
+	try {
+		const raw = localStorage.getItem(SENTINEL_SEEN_KEY);
+		if (!raw) return {};
+		const obj = JSON.parse(raw);
+		return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
+	} catch {
+		return {};
+	}
+}
+
+function saveSentinelSeen(map) {
+	try {
+		const now = Date.now();
+		const clean = {};
+		for (const [k, v] of Object.entries(map || {})) {
+			const ts = Number(v || 0);
+			if (ts > 0 && now - ts < 7 * DAY_MS) clean[k] = ts;
+		}
+		localStorage.setItem(SENTINEL_SEEN_KEY, JSON.stringify(clean));
+	} catch {
+		// ignore
+	}
+}
+
+function loadProgressSnapshots() {
+	try {
+		const raw = localStorage.getItem(PROGRESS_SNAP_KEY);
+		if (!raw) return [];
+		const arr = JSON.parse(raw);
+		return Array.isArray(arr) ? arr : [];
+	} catch {
+		return [];
+	}
+}
+
+function saveProgressSnapshots(list) {
+	try {
+		localStorage.setItem(PROGRESS_SNAP_KEY, JSON.stringify((list || []).slice(-180)));
+	} catch {
+		// ignore
+	}
+}
+
+function fmtLocalDayKey(ts = Date.now()) {
+	const d = new Date(ts);
+	const y = d.getFullYear();
+	const m = String(d.getMonth() + 1).padStart(2, "0");
+	const day = String(d.getDate()).padStart(2, "0");
+	return `${y}-${m}-${day}`;
+}
+
+function upsertProgressSnapshot(entry) {
+	if (!entry || !entry.date || !entry.ruleset) return loadProgressSnapshots();
+	const list = loadProgressSnapshots();
+	const idx = list.findIndex((x) => x.date === entry.date && x.ruleset === entry.ruleset);
+	const merged = idx >= 0
+		? {
+				...list[idx],
+				...entry,
+				pp: Number(entry.pp || 0) > 0 ? Number(entry.pp) : Number(list[idx].pp || 0),
+				rank: Number(entry.rank || 0) > 0 ? Number(entry.rank) : Number(list[idx].rank || 0),
+				avgAcc: Number(entry.avgAcc || 0) > 0 ? Number(entry.avgAcc) : Number(list[idx].avgAcc || 0),
+				updatedAt: Date.now(),
+			}
+		: { ...entry, updatedAt: Date.now() };
+	if (idx >= 0) list[idx] = merged;
+	else list.push(merged);
+	list.sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.ruleset).localeCompare(String(b.ruleset)));
+	const trimmed = list.slice(-180);
+	saveProgressSnapshots(trimmed);
+	return trimmed;
+}
+
+function exportSkillPilotBundle() {
+	return {
+		format: "SkillPilotConfigBundle",
+		version: 1,
+		appVersion: "2.8.0",
+		exportedAt: Date.now(),
+		data: {
+			prefs: loadPrefs(),
+			hudPositions: loadHudPositions(),
+			hudCollapsed: loadHudCollapsed(),
+			launcherPos: loadLauncherPos(),
+			playlistBackups: loadPlaylistBackups(),
+			offlineHistory: loadOfflineHistory(),
+			progressSnapshots: loadProgressSnapshots(),
+		},
+	};
+}
+
+function validateAndImportSkillPilotBundle(rawInput) {
+	let obj = rawInput;
+	if (typeof rawInput === "string") {
+		const trimmed = rawInput.trim();
+		if (!trimmed) return { ok: false, error: "导入内容为空，请粘贴 JSON 或选择导出文件。" };
+		try {
+			obj = JSON.parse(trimmed);
+		} catch (e) {
+			return { ok: false, error: `JSON 语法无效：${e?.message || "解析失败"}` };
+		}
+	}
+	if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+		return { ok: false, error: "无效的迁移包结构：根节点必须是 JSON 对象。" };
+	}
+	if (obj.format !== "SkillPilotConfigBundle" || !obj.data || typeof obj.data !== "object" || Array.isArray(obj.data)) {
+		return { ok: false, error: "非 SkillPilot 配置迁移包（缺少 format: SkillPilotConfigBundle 或 data 字段）。" };
+	}
+	const src = obj.data;
+	const hasAnyKnown = ["prefs", "hudPositions", "hudCollapsed", "launcherPos", "playlistBackups", "offlineHistory", "progressSnapshots"].some((k) => src[k] !== undefined);
+	if (!hasAnyKnown) {
+		return { ok: false, error: "迁移包内不包含任何可识别的配置或备份字段。" };
+	}
+
+	const applied = {};
+	if (src.prefs && typeof src.prefs === "object" && !Array.isArray(src.prefs)) {
+		const nextPrefs = normalizePrefs(src.prefs);
+		savePrefs(nextPrefs);
+		applied.prefs = nextPrefs;
+	}
+	if (src.hudPositions && typeof src.hudPositions === "object" && !Array.isArray(src.hudPositions)) {
+		const curPos = loadHudPositions();
+		const nextPos = { ...curPos };
+		let cnt = 0;
+		for (const k of HUD_CARD_IDS) {
+			const p = src.hudPositions[k];
+			if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) {
+				nextPos[k] = { x: clamp(Math.round(Number(p.x)), -100, 10000), y: clamp(Math.round(Number(p.y)), -100, 10000) };
+				cnt++;
+			}
+		}
+		if (cnt > 0) {
+			saveHudPositions(nextPos);
+			applied.hudPositions = nextPos;
+		}
+	}
+	if (src.hudCollapsed && typeof src.hudCollapsed === "object" && !Array.isArray(src.hudCollapsed)) {
+		const nextCol = loadHudCollapsed();
+		for (const k of HUD_CARD_IDS) {
+			if (k in src.hudCollapsed) nextCol[k] = Boolean(src.hudCollapsed[k]);
+		}
+		saveHudCollapsed(nextCol);
+		applied.hudCollapsed = nextCol;
+	}
+	if (src.launcherPos && typeof src.launcherPos === "object" && !Array.isArray(src.launcherPos)) {
+		const nextLp = {
+			side: src.launcherPos.side === "right" ? "right" : "left",
+			topPct: clamp(Number(src.launcherPos.topPct ?? 0.78), 0.06, 0.90),
+		};
+		saveLauncherPos(nextLp);
+		applied.launcherPos = nextLp;
+	}
+	if (Array.isArray(src.playlistBackups)) {
+		const validBackups = src.playlistBackups
+			.filter((b) => b && typeof b === "object" && typeof b.code === "string" && b.code.trim().length >= 8)
+			.slice(0, 20)
+			.map((b, i) => ({
+				id: String(b.id || `imp-${Date.now()}-${i}`),
+				savedAt: Number.isFinite(Number(b.savedAt)) ? Number(b.savedAt) : Date.now(),
+				name: String(b.name || "Imported Backup").slice(0, 80),
+				ruleset: String(b.ruleset || "mania7k"),
+				count: Math.max(0, Math.round(Number(b.count || 0))),
+				reason: String(b.reason || "JSON 迁移包导入").slice(0, 80),
+				code: b.code.trim(),
+			}));
+		savePlaylistBackups(validBackups);
+		applied.backupsCount = validBackups.length;
+	}
+	if (Array.isArray(src.offlineHistory)) {
+		const validHist = src.offlineHistory
+			.filter((r) => r && typeof r === "object" && typeof r.id === "string" && Number.isFinite(Number(r.openedAt)))
+			.slice(0, 80);
+		saveOfflineHistory(validHist);
+		applied.historyCount = validHist.length;
+	}
+	if (Array.isArray(src.progressSnapshots)) {
+		const validSnaps = src.progressSnapshots
+			.filter((s) => s && typeof s === "object" && typeof s.date === "string" && typeof s.ruleset === "string")
+			.slice(-180);
+		saveProgressSnapshots(validSnaps);
+		applied.snapshotsCount = validSnaps.length;
+	}
+	return { ok: true, applied };
+}
+
+function downloadJsonFile(filename, text) {
+	const blob = new Blob([text], { type: "application/json;charset=utf-8;" });
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function resetLauncherPosStorage() {
+	try {
+		localStorage.removeItem(LAUNCHER_POS_KEY);
+	} catch {
+		// ignore
+	}
+	return { side: "left", topPct: 0.78 };
 }
 
 function loadLauncherPos() {
@@ -760,20 +1181,30 @@ function spDiagnoseAccBottleneck({ ruleset = "mania7k", skills = SKILLS_7K, merg
 	const svEff = svObj && (svObj.level > 0 || svObj.prestige > 0) ? spEffectiveLevelOf(svObj) : null;
 
 	const shape = warmProfile?.shape || spWarmShape(Number(mergedSkills?.stamina?.upgrades || 0), warmProfile?.warmGenes || {});
-	const wuLive = Boolean(warmup?.live) && Number.isFinite(warmup?.minutes);
-	const wuMin = wuLive ? Number(warmup.minutes) : null;
-	const wuFat = wuMin != null ? spFatigueOf(wuMin) : 0;
-	const wuWarmth = wuMin != null ? spWarmthAt(wuMin, shape.curve) : 1;
-	const wuStr = wuMin != null ? spPlayStrengthMult(100, wuFat, wuWarmth) : 1;
+	const hasBar = Boolean(warmup?.live) && typeof warmup?.bar === "number" && Number.isFinite(warmup.bar);
+	const wuBar = hasBar ? clamp(warmup.bar, 0, 1) : null;
+	const wuLive = Boolean(warmup?.live) && (Number.isFinite(warmup?.minutes) || hasBar);
+	const wuMin = Number.isFinite(warmup?.minutes) && warmup.minutes > 0
+		? Number(warmup.minutes)
+		: (wuBar != null ? shape.minutesAtBar(wuBar) : null);
+	const wuFat = wuBar != null && wuBar < 0.78
+		? 0
+		: (wuMin != null ? spFatigueOf(wuMin) : 0);
+	// Respect server warmup.bar (which includes live momentum gear): bar >= 0.40 is Peak (100% warmed up, never "冷手"!)
+	const rawWarmth = wuMin != null ? spWarmthAt(wuMin, shape.curve) : 1;
+	const wuWarmth = wuBar != null
+		? (wuBar >= 0.40 ? 1.0 : Math.max(rawWarmth, clamp(wuBar / 0.40, 0, 1)))
+		: rawWarmth;
+	const wuStr = wuLive ? spPlayStrengthMult(100, wuFat, wuWarmth) : 1;
 
 	const issues = [];
 	let severity = "ok";
-	if (wuFat > 0.02) {
+	if (wuFat > 0.02 || (wuBar != null && wuBar >= 0.80)) {
 		severity = "warn";
-		issues.push(`疲劳 ${Math.round(wuMin)}m（物理发挥≈${Math.round(wuStr * 100)}%/XP×${Math.round(spXpKept(wuFat) * 100)}%）`);
-	} else if (wuLive && wuWarmth < 0.88) {
+		issues.push(`疲劳 ${wuMin != null ? `${Math.round(wuMin)}m` : `${Math.round((wuBar || 0.85) * 100)}%`}（物理发挥≈${Math.round(wuStr * 100)}%/XP×${Math.round(spXpKept(wuFat) * 100)}%）`);
+	} else if (wuLive && (wuBar != null ? wuBar < 0.38 : wuWarmth < 0.88)) {
 		severity = "warn";
-		issues.push(`冷手 ${Math.round((warmup.bar ?? 0.2) * 100)}%（物理发挥≈${Math.round(wuStr * 100)}%）`);
+		issues.push(`未热身 ${Math.round((wuBar ?? 0.25) * 100)}%（物理发挥≈${Math.round(wuStr * 100)}%）`);
 	}
 	if (focusEff != null && focusEff < 90 && (physMed === 0 || focusEff <= physMed - 8)) {
 		if (severity !== "warn") severity = "warn";
@@ -972,8 +1403,9 @@ function spExtractWarmGenes(genetics) {
 	const effect = (id, per) => {
 		const hit = findTier(id);
 		if (!hit || hit.tier <= 0) return 0;
+		if (!ring.length && !picks.length) return per * hit.tier;
 		const str = strength(hit.skill);
-		return per * hit.tier * (str > 0 ? str : 1);
+		return per * hit.tier * str;
 	};
 	return {
 		warmHold: effect("stayWarm", 10),
@@ -2403,6 +2835,354 @@ function recommendNewMapRate(mapInfo, passStats) {
 	};
 }
 
+function buildUnplayedGemPool(data, maxPlayCap = 5) {
+	if (!data) return { rawEntries: [], candidates: [], maxPlayCap };
+	const ruleset = "mania7k";
+	const targetKeys = 7;
+	const skills = SKILLS_7K;
+	const playedCounts = data.playedBidCounts || {};
+	const focusEff = spGetFocusEffLevel(ruleset, data.skillDetails);
+	const focusDrift = focusEff != null ? spFocusDriftModel(focusEff) : null;
+	const safeSr = Number(data.passStats?.safeSr || 0);
+
+	const rawEntries = [];
+	const candidates = [];
+
+	for (const [bid, meta] of metaCache.entries()) {
+		if (!meta || !meta.folder || !meta.osuFile) continue;
+		if (meta.keys && meta.keys !== targetKeys) continue;
+		const playCnt = Number(playedCounts[bid] || 0);
+		const chart = chartCache.get(bid);
+		rawEntries.push({ bid, playCnt, hasChart: Boolean(chart) });
+		if (!chart || playCnt > maxPlayCap) continue;
+
+		const dur = normalizeDurSec(meta.dur || chart.durSec || 150) || 150;
+		const sr = Number(meta.sr || 0);
+		const rec = recommendNewMapRate({
+			bid,
+			dur,
+			sr,
+			lnRatio: Number(chart.lnRatio ?? meta.lnRatio ?? 0),
+			objects: Number(chart.totalObjs ?? meta.objects ?? 0),
+			bpm: Number(meta.bpm || 0),
+		}, data.passStats);
+
+		const passRatePct = Number(rec.pred?.passRatePct ?? 0);
+		if (rec.pred?.status === "fail") continue;
+
+		const r = Number(rec.idealRate || 1);
+		const effSec = Number(rec.effSec || dur);
+		const lenMult = Number(rec.lenMult || 1);
+		const p95 = Number(chart.p95Nps || 0) * r;
+		const avgNps = Number(chart.avgNps || 0) * r;
+		const peakNps = Number(chart.peakNps1s || 0) * r;
+		const peakJack = Number(chart.peakJack1s || 0) * r;
+		const peakCol = Number(chart.peakColNps || 0) * r;
+		const lnRatio = Number(chart.lnRatio || 0);
+		const maxHold = Number(chart.maxSimulHold || 0);
+		const svJumps = Number(chart.svJumps || 0);
+		const spikeRatio = peakNps / Math.max(1, p95);
+		const smoothness = 1 / (1 + Math.max(0, spikeRatio - 1.22));
+		const predAcc = Number(rec.pred?.predAcc ?? 94);
+		const driftFit = focusDrift
+			? (effSec <= focusDrift.driftHoldSec * 1.15 ? 16 : -clamp((effSec - focusDrift.driftHoldSec) / 14, 0, 18))
+			: 6;
+
+		const scores = {};
+		const scoreSkill = (sk) => {
+			if (sk === "ln" || sk === "release") {
+				return lnRatio * 58 + Math.min(24, maxHold * 4.2) + (lenMult - 1) * 11 + (lnRatio >= 0.35 ? 10 : -18);
+			}
+			if (sk === "jacks" || sk === "jackspeed") {
+				return Math.min(42, Number(chart.jackRatio || 0) * 185) + Math.min(34, peakJack * 2.5) + Math.min(20, peakCol * 1.35) - lnRatio * 20;
+			}
+			if (sk === "speed" || sk === "stamina") {
+				const base = Math.min(44, p95 * 1.65) + Math.min(34, avgNps * 2.15) + (sk === "stamina" ? (lenMult - 1) * 14 : 0);
+				return base * (1 - lnRatio * 0.65);
+			}
+			if (sk === "sv" || sk === "speedjam") {
+				return svJumps >= 3 ? (Math.min(72, svJumps * 4.0) + 16 + (lenMult - 1) * 5) : 0;
+			}
+			if (sk === "technical" || sk === "reading" || sk === "independence" || sk === "coordination") {
+				return Math.min(38, Number(chart.chord3Pct || 0) * 78) + Math.min(28, Number(chart.chord4Pct || 0) * 125) + Math.min(20, Math.max(0, spikeRatio - 1.05) * 28) + Math.min(12, lnRatio * 25);
+			}
+			if (sk === "accuracy" || sk === "focus" || sk === "consistency" || sk === "concentration") {
+				return smoothness * 44 + clamp((predAcc - 91) * 4.2, -10, 26) + driftFit + (lenMult - 1) * 8;
+			}
+			if (sk === "memory") {
+				return (lenMult - 1) * 28 + Math.min(34, Number(chart.totalObjs || 0) / 55) + (passRatePct >= 92 ? 14 : 0);
+			}
+			return 20;
+		};
+
+		let bestSkill = skills[0];
+		let bestRaw = -1;
+		for (const sk of skills) {
+			const sc = Math.max(0, scoreSkill(sk));
+			scores[sk] = sc;
+			if (sc > bestRaw) {
+				bestRaw = sc;
+				bestSkill = sk;
+			}
+		}
+
+		const srBonus = safeSr > 0 && rec.effSr > 0
+			? clamp(1 - Math.abs(rec.effSr / safeSr - 0.88) * 0.45, 0.72, 1.08)
+			: 0.92;
+		const multFactor = (0.64 + 0.36 * clamp(lenMult / 3, 0.33, 1)) * clamp((passRatePct - 62) / 36, 0.45, 1.06) * srBonus;
+
+		const tags = [];
+		if (lnRatio >= 0.35) tags.push(`LN ${Math.round(lnRatio * 100)}%`);
+		if (svJumps >= 5) tags.push(`SV ${svJumps}跳`);
+		if (peakJack >= 7) tags.push(`纵连 ${peakJack.toFixed(0)}/s`);
+		if (p95 >= 16 && lnRatio < 0.35) tags.push(`P95 ${p95.toFixed(0)} NPS`);
+		if (lenMult >= 2.2) tags.push(`${lenMult}x黄金长曲`);
+		if (!tags.length) tags.push(rec.physicsTag || `均速 ${avgNps.toFixed(1)} NPS`);
+
+		candidates.push({
+			bid,
+			title: meta.title || `Beatmap #${bid}`,
+			version: meta.version || "",
+			sr,
+			dur,
+			playCnt,
+			idealRate: r,
+			effSr: rec.effSr,
+			effSec,
+			lenMult,
+			pred: rec.pred,
+			passRatePct,
+			scores,
+			bestSkill,
+			multFactor,
+			reasonTag: tags.slice(0, 3).join(" · "),
+			physicsTag: rec.physicsTag,
+		});
+	}
+	return { rawEntries, candidates, maxPlayCap };
+}
+
+function mineUnplayedGems({ data, pool = null, targetSkill = "all", maxPlays = 0, minPassPct = 85, limit = 40 } = {}) {
+	if (!data) return { items: [], totalUnplayed: 0, totalModeled: 0 };
+	const skills = SKILLS_7K;
+	const cap = Math.max(5, Number(maxPlays || 0));
+	const activePool = (pool && pool.maxPlayCap >= maxPlays) ? pool : buildUnplayedGemPool(data, cap);
+
+	let totalUnplayed = 0;
+	let totalModeled = 0;
+	for (const e of activePool.rawEntries) {
+		if (e.playCnt <= maxPlays) {
+			totalUnplayed++;
+			if (e.hasChart) totalModeled++;
+		}
+	}
+
+	const items = [];
+	for (const c of activePool.candidates) {
+		if (c.playCnt > maxPlays || c.passRatePct < minPassPct) continue;
+		const pickedSkill = targetSkill !== "all" && skills.includes(targetSkill) ? targetSkill : c.bestSkill;
+		const aff = c.scores[pickedSkill] || 0;
+		if (targetSkill !== "all" && aff < 28) continue;
+		const gemScore = Math.round(clamp(aff * c.multFactor, 1, 99));
+		items.push({
+			bid: c.bid,
+			title: c.title,
+			version: c.version,
+			sr: c.sr,
+			dur: c.dur,
+			playCnt: c.playCnt,
+			idealRate: c.idealRate,
+			effSr: c.effSr,
+			effSec: c.effSec,
+			lenMult: c.lenMult,
+			pred: c.pred,
+			passRatePct: c.passRatePct,
+			bestSkill: pickedSkill,
+			gemScore,
+			reasonTag: c.reasonTag,
+			physicsTag: c.physicsTag,
+		});
+	}
+
+	items.sort((a, b) => (b.gemScore - a.gemScore) || (b.passRatePct - a.passRatePct) || (b.lenMult - a.lenMult));
+	return {
+		items: items.slice(0, clamp(Number(limit || 40), 10, 120)),
+		totalUnplayed,
+		totalModeled,
+	};
+}
+
+function buildSessionChartData(recentPlayLog = [], scope = "session", launchAt = SP_LAUNCH_AT, now = Date.now()) {
+	const arr = Array.isArray(recentPlayLog) ? recentPlayLog : [];
+	let filtered;
+	if (scope === "session") {
+		filtered = arr.filter((p) => Number(p.playedAt || 0) >= launchAt);
+	} else if (scope === "h24") {
+		filtered = arr.filter((p) => Number(p.playedAt || 0) >= now - DAY_MS);
+	} else {
+		filtered = arr.slice(-50);
+	}
+	const bars = filtered.slice(-60);
+	let plays = filtered.length;
+	let fails = 0;
+	let totalXp = 0;
+	let bestXp = 0;
+	let accSum = 0;
+	let accCnt = 0;
+	const positiveXps = [];
+	for (const p of filtered) {
+		const xp = Math.max(0, Number(p.totalXp || 0));
+		totalXp += xp;
+		if (xp > bestXp) bestXp = xp;
+		if (!p.passed) fails++;
+		if (xp > 0) positiveXps.push(xp);
+		if (Number(p.acc || 0) > 0) {
+			accSum += Number(p.acc);
+			accCnt++;
+		}
+	}
+	let latestVsFirstPct = null;
+	if (positiveXps.length >= 6) {
+		const firstAvg = (positiveXps[0] + positiveXps[1] + positiveXps[2]) / 3;
+		const lastAvg = (positiveXps[positiveXps.length - 1] + positiveXps[positiveXps.length - 2] + positiveXps[positiveXps.length - 3]) / 3;
+		if (firstAvg > 0) latestVsFirstPct = Math.round(((lastAvg - firstAvg) / firstAvg) * 100);
+	} else if (positiveXps.length >= 2 && positiveXps[0] > 0) {
+		latestVsFirstPct = Math.round(((positiveXps[positiveXps.length - 1] - positiveXps[0]) / positiveXps[0]) * 100);
+	}
+	return {
+		bars,
+		plays,
+		fails,
+		totalXp,
+		avgXp: plays > 0 ? totalXp / plays : 0,
+		bestXp,
+		avgAcc: accCnt > 0 ? accSum / accCnt : 0,
+		latestVsFirstPct,
+	};
+}
+
+function evaluateSentinelAlerts({ data, host, liveWarmup, prefs, seenMap = {}, now = Date.now(), cooldownMs = 4 * 3600 * 1000 } = {}) {
+	if (!data || !prefs?.sentinelEnabled) return { alerts: [], nextSeen: seenMap };
+	const ruleset = data.ruleset || "mania7k";
+	const alerts = [];
+	const isCooling = (fp) => {
+		const prev = Number(seenMap?.[fp] || 0);
+		return prev > 0 && (now - prev) < cooldownMs;
+	};
+
+	// 1. Consecutive Fail Streak (>= 3 trailing fails)
+	if (prefs.sentinelFailStreak) {
+		const log = Array.isArray(data.recentPlayLog) ? data.recentPlayLog : [];
+		let streak = 0;
+		for (let i = log.length - 1; i >= 0; i--) {
+			if (!log[i].passed) streak++;
+			else break;
+		}
+		if (streak >= 3) {
+			const last = log[log.length - 1];
+			const fp = `fail:${ruleset}:${last?.bid || 0}:${Math.floor(streak / 3)}`;
+			if (!isCooling(fp)) {
+				alerts.push({
+					id: fp,
+					kind: "failStreak",
+					severity: "danger",
+					badge: "连败熔断",
+					title: `已连续 ${streak} 局未能通关`,
+					detail: `最近翻车曲：${last?.title || "未知曲目"} (${Number(last?.rate || 1).toFixed(2)}x) · 建议立即体检当前歌单或下调倍速`,
+					jumpTab: "passcheck",
+					cta: "前往歌单体检",
+				});
+			}
+		}
+	}
+
+	// 2. Fatigue Overheat Warning (>= 285m or bar >= 76%)
+	if (prefs.sentinelFatigue) {
+		const wu = liveWarmup?.live ? liveWarmup : data.warmup;
+		const bar = Number(wu?.bar ?? 0);
+		const mins = Number(wu?.minutes ?? 0);
+		if (wu?.live && (mins >= 285 || bar >= 0.76)) {
+			const fp = `fatigue:${ruleset}`;
+			if (!isCooling(fp)) {
+				const xpKept = Math.round(spXpKept(spFatigueOf(mins || 300)) * 100);
+				alerts.push({
+					id: fp,
+					kind: "fatigue",
+					severity: "warn",
+					badge: "热身过热预警",
+					title: mins >= SP_FATIGUE_FROM ? `已进入 Fatigue 疲劳区 (${Math.round(bar * 100)}%)` : `热身逼近疲劳红线 (${Math.round(mins)}m / 300m)`,
+					detail: `当前物理技能 XP 保留率 ${xpKept}% · 建议穿插慢速或非物理降温图，将热身压回 40%–60% 黄金 Peak`,
+					jumpTab: "planner",
+					cta: "打开 Peak 编排",
+				});
+			}
+		}
+	}
+
+	// 3. Smart Prestige Ready (only for skills recommended to prestige — never nags Focus "建议卡109"!)
+	if (prefs.sentinelPrestige) {
+		const genetics = (() => { try { return host?.state?.current?.()?.genetics || data.liveProfile?.genetics || null; } catch { return null; } })();
+		for (const sk of data.skills || []) {
+			const a = data.skillDetails?.[sk] || {};
+			const b = data.liveProfile?.skills?.[sk] || {};
+			const obj = {
+				level: typeof b.level === "number" && (b.level > 0 || b.prestige > 0 || !a.level) ? b.level : Number(a.level || 0),
+				prestige: Number(b.prestige ?? a.prestige ?? 0),
+				lifetimeXp: Number(b.lifetimeXp ?? a.lifetimeXp ?? 0),
+			};
+			if (obj.level < spPrestigeReqLevel(obj.prestige)) continue;
+			const adv = spPrestigeAdvice(sk, obj, { ruleset, immuneSet: data.immuneSet, genetics });
+			if (adv && (adv.tag === "建议转生" || adv.tag === "按基因可转")) {
+				const fp = `prestige:${ruleset}:${sk}:${obj.prestige}`;
+				if (!isCooling(fp)) {
+					const en = SKILL_SHORT[sk]?.[0] || sk;
+					alerts.push({
+						id: fp,
+						kind: "prestige",
+						severity: "ok",
+						badge: "转生就绪",
+						title: `${en} 已达 Lv.${obj.level}（${adv.tag}）`,
+						detail: adv.tip,
+						jumpTab: "skills",
+						cta: "查看技能与基因",
+					});
+					break;
+				}
+			}
+		}
+	}
+
+	// 4. Affordable High-ROI Gene
+	if (prefs.sentinelGene) {
+		const st = (() => { try { return host?.state?.current?.() || null; } catch { return null; } })();
+		const genes = Array.isArray(st?.genes) ? st.genes : [];
+		if (genes.length && st?.genetics) {
+			const ranked = genes
+				.map((g) => ({ g, gain: spCalcGeneGain(st.genetics, g) }))
+				.filter((x) => x.gain)
+				.sort((a, b) => b.gain.perClimaxx - a.gain.perClimaxx);
+			const top = ranked[0];
+			if (top) {
+				const fp = `gene:${ruleset}:${top.g.id}:${top.g.tier}`;
+				if (!isCooling(fp)) {
+					alerts.push({
+						id: fp,
+						kind: "gene",
+						severity: "ok",
+						badge: "高 ROI 基因可购",
+						title: `${top.g.name || top.g.id} T${top.g.tier} (${top.g.price} λ)`,
+						detail: `预计提升 +${top.gain.xpPct.toFixed(2)}% XP（每 100λ +${(top.gain.perClimaxx * 10000).toFixed(2)}%）· 所属树 ${SKILL_LABELS[top.g.skill] || top.g.skill}`,
+						jumpTab: "skills",
+						cta: "查看基因顾问",
+					});
+				}
+			}
+		}
+	}
+
+	return { alerts, nextSeen: seenMap };
+}
+
 function estimateNewMapPreview(dur, sr) {
 	const d = normalizeDurSec(dur) || 150;
 	const idealRate = clamp(Math.round((d / 280) * 20) / 20, 0.5, 1.2);
@@ -2538,14 +3318,8 @@ async function fetchMissingMeta(host, beatmapIds) {
 	return changed;
 }
 
-// ─── Core Analyzer (Live DB + Warm-up Snapshot + 24h Mindblock) ─────────────
-function detectRuleset(host) {
-	try {
-		const rs = host?.ruleset?.current?.() || globalThis.ossIdle?.ruleset?.current?.();
-		if (rs) return rs;
-	} catch {
-		// fallback
-	}
+// ─── Core Analyzer (7K Mania Exclusive · Live DB + Warm-up Snapshot + 24h Mindblock) ───
+function detectRuleset() {
 	return "mania7k";
 }
 
@@ -2630,8 +3404,8 @@ function rowMatchesRuleset(ruleset, bid, gains) {
 }
 
 async function analyzeDatabase(host, offlineWindow = null, { forceProfile = false } = {}) {
-	const ruleset = detectRuleset(host);
-	const targetKeys = ruleset === "mania4k" ? 4 : 7;
+	const ruleset = "mania7k";
+	const targetKeys = 7;
 	await scanDesktopLibrary(targetKeys);
 
 	let characterId = 0;
@@ -2660,13 +3434,10 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		}
 		// Read real character skill levels, XP, prestige, upgrades & overdrive for both .osu simulation and Skills/Genes ETA tab!
 		if (characterId) {
-			const skTable = ruleset === "mania7k" ? "character_mania7k" : "character";
-			const idCol = ruleset === "mania7k" ? "characterId" : "id";
-			const skRows = await selectSql(`SELECT * FROM ${skTable} WHERE ${idCol} = ? LIMIT 1`, [characterId]).catch(() => []);
+			const skRows = await selectSql("SELECT * FROM character_mania7k WHERE characterId = ? LIMIT 1", [characterId]).catch(() => []);
 			if (skRows.length) {
 				const row = skRows[0];
-				const skList = ruleset === "mania4k" ? SKILLS_4K : SKILLS_7K;
-				for (const sk of skList) {
+				for (const sk of SKILLS_7K) {
 					const baseL = Number(row[`${sk}Level`] ?? row[sk] ?? 0);
 					const prest = Number(row[`${sk}Prestige`] || 0);
 					const xpCur = Number(row[`${sk}Xp`] || 0);
@@ -2703,9 +3474,9 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		params,
 	);
 
-	// Also read all score rows (including Failed grade='F' runs) for accurate whole-playlist Pass/Fail prediction
+	// Also read all score rows (including Failed grade='F' runs) with primary key s.id for exact score_xp foreign-key join & 7K isolation
 	const allScoreRows = await selectSql(
-		`SELECT s.beatmapId, s.rate, s.mods, s.grade, s.accuracy, s.MISS, s.pp, s.playedAt
+		`SELECT s.id, s.beatmapId, s.rate, s.mods, s.grade, s.accuracy, s.MISS, s.pp, s.playedAt
 		 FROM score s
 		 ${whereChar}
 		 ORDER BY s.playedAt ASC`,
@@ -2713,18 +3484,85 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 	);
 	const comboPassStats = new Map();
 	const mapRateHistory = new Map();
+	const playedBidCounts = {};
 	const passedEffSrs = [];
 	const rawFeatureRows = [];
 	const recentBids = [];
 
+	// Index 7K score_xp gains by scoreId (s.id) and quarantine any 4K / non-7K scoreIds & beatmapIds
+	const xpRowById = new Map();
+	const xpRowByKey = new Map();
+	const foreignScoreIds = new Set();
+	const foreignBids = new Set();
+	const verified7kBids = new Set();
+	for (const xr of rows) {
+		const xId = Number(xr.id || 0);
+		const xBid = Number(xr.beatmapId);
+		const xMeta = metaCache.get(xBid);
+		if (xMeta?.keys && xMeta.keys !== 7) {
+			if (xId > 0) foreignScoreIds.add(xId);
+			foreignBids.add(xBid);
+			continue;
+		}
+		let gains = null;
+		try {
+			gains = typeof xr.gains === "string" ? JSON.parse(xr.gains) : xr.gains;
+		} catch {
+			continue;
+		}
+		if (!gains || typeof gains !== "object") continue;
+		let has4kOnly = false;
+		for (const [gk, gv] of Object.entries(gains)) {
+			if (Number(gv || 0) > 0 && ONLY_4K_KEYS.has(gk)) {
+				has4kOnly = true;
+				break;
+			}
+		}
+		if (has4kOnly || !rowMatchesRuleset("mania7k", xBid, gains)) {
+			if (xId > 0) foreignScoreIds.add(xId);
+			if (has4kOnly) foreignBids.add(xBid);
+			continue;
+		}
+		verified7kBids.add(xBid);
+		let tot = 0;
+		let topSk = "";
+		let topV = 0;
+		for (const [k, v] of Object.entries(gains)) {
+			const nv = Number(v || 0);
+			if (nv > 0) {
+				tot += nv;
+				if (nv > topV) { topV = nv; topSk = k; }
+			}
+		}
+		const xpSummary = { totalXp: tot, topSkill: topSk, topSkillXp: topV };
+		if (xId > 0) xpRowById.set(xId, xpSummary);
+		xpRowByKey.set(`${Number(xr.playedAt || 0)}|${xBid}`, xpSummary);
+	}
+	const recentPlayBuf = [];
+	const dailyAggMap = new Map();
+	const cutoff30d = Date.now() - 30 * DAY_MS;
+	const valid7kRecentBids = [];
+
 	for (const r of allScoreRows) {
+		const scoreId = Number(r.id || 0);
 		const bid = Number(r.beatmapId);
+		const meta = metaCache.get(bid);
+		if ((scoreId > 0 && foreignScoreIds.has(scoreId)) || foreignBids.has(bid) || (meta?.keys && meta.keys !== 7)) {
+			continue;
+		}
 		const rate = Math.round(Number(r.rate || 1) * 100) / 100;
 		const mods = normalizeMods(r.mods || "", false);
 		const grade = String(r.grade || "").toUpperCase();
 		const passed = grade !== "F" && grade !== "FAIL";
 		const acc = Number(r.accuracy || 0) * 100;
 		const miss = Number(r.MISS || 0);
+		const ppVal = Number(r.pp || 0);
+		const playedAt = Number(r.playedAt || 0);
+		const xpHit = (scoreId > 0 ? xpRowById.get(scoreId) : undefined) || xpRowByKey.get(`${playedAt}|${bid}`);
+		const isVerified7k = meta?.keys === 7 || verified7kBids.has(bid) || Boolean(xpHit);
+		if (!isVerified7k && passed) continue;
+
+		valid7kRecentBids.push(bid);
 		const ck = `${bid}|${rate}|${mods}`;
 
 		let st = comboPassStats.get(ck);
@@ -2745,9 +3583,36 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		if (!mh) { mh = []; mapRateHistory.set(bid, mh); }
 		mh.push({ rate, mods, passed, acc });
 
-		const meta = metaCache.get(bid);
-		const metaMatchesKey = !meta?.keys || (ruleset === "mania7k" ? meta.keys === 7 : meta.keys === 4);
-		if (meta?.sr > 0 && metaMatchesKey && !mods.includes("NF")) {
+		playedBidCounts[bid] = (playedBidCounts[bid] || 0) + 1;
+		if (playedAt >= cutoff30d) {
+			const dk = fmtLocalDayKey(playedAt);
+			let da = dailyAggMap.get(dk);
+			if (!da) {
+				da = { date: dk, plays: 0, fails: 0, totalXp: 0, accSum: 0, accCnt: 0, bestPp: 0 };
+				dailyAggMap.set(dk, da);
+			}
+			da.plays++;
+			if (!passed) da.fails++;
+			if (xpHit?.totalXp > 0) da.totalXp += xpHit.totalXp;
+			if (acc > 0) { da.accSum += acc; da.accCnt++; }
+			if (passed && ppVal > da.bestPp) da.bestPp = ppVal;
+		}
+		recentPlayBuf.push({
+			playedAt,
+			bid,
+			title: meta?.title || `Beatmap #${bid}`,
+			rate,
+			mods: mods || "NM",
+			acc,
+			pp: ppVal,
+			passed,
+			totalXp: xpHit?.totalXp || 0,
+			topSkill: xpHit?.topSkill || "",
+			topSkillXp: xpHit?.topSkillXp || 0,
+		});
+		if (recentPlayBuf.length > 140) recentPlayBuf.shift();
+
+		if (meta?.sr > 0 && !mods.includes("NF")) {
 			const feat = buildFeatureVec({
 				sr: meta.sr,
 				dur: meta.dur,
@@ -2757,7 +3622,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 				rate,
 				mods,
 			});
-			rawFeatureRows.push({ ...feat, bid, passed, acc, miss, playedAt: Number(r.playedAt || 0) });
+			rawFeatureRows.push({ ...feat, bid, passed, acc, miss, playedAt });
 			if (passed) passedEffSrs.push(feat.effSr);
 		}
 	}
@@ -2769,8 +3634,8 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		const recencyWeight = Math.max(0.25, Math.exp(-ageDays / 10)) * (0.6 + 0.4 * (idx / Math.max(1, recentEra.length)));
 		return { ...x, recencyWeight };
 	});
-	for (let i = allScoreRows.length - 1; i >= Math.max(0, allScoreRows.length - 12); i--) {
-		recentBids.push(Number(allScoreRows[i].beatmapId));
+	for (let i = valid7kRecentBids.length - 1; i >= Math.max(0, valid7kRecentBids.length - 12); i--) {
+		recentBids.push(valid7kRecentBids[i]);
 	}
 	passedEffSrs.sort((a, b) => a - b);
 	const safeSr = passedEffSrs.length
@@ -2782,11 +3647,11 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 	const maxSafeSr = safeSr;
 
 	const { playlists: nativePlaylists, activeId: activePlaylistId } = await loadNativePlaylists(
-		characterId, ruleset, host, recentBids,
+		characterId, "mania7k", host, recentBids,
 	);
 
-	const skills = ruleset === "mania4k" ? SKILLS_4K : SKILLS_7K;
-	const immuneSet = ruleset === "mania4k" ? MINDBLOCK_IMMUNE_4K : MINDBLOCK_IMMUNE_7K;
+	const skills = SKILLS_7K;
+	const immuneSet = MINDBLOCK_IMMUNE_7K;
 	const now = Date.now();
 	const cutoff24h = now - DAY_MS;
 
@@ -2886,9 +3751,15 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			const recentPlays = plays.slice(-10);
 			const recentXps = recentPlays.map((p) => Number(p.gains[sk] || 0));
 			const last3 = recentXps.slice(-3);
-			const outdated = last3.length >= 3 && last3.every((v) => v <= 0);
+			const last2 = recentXps.slice(-2);
+			// Quarantine maps that already hit the level-up 0-XP floor cliff (last 3 <= 0, or >=3 plays with last 2 already 0)
+			const outdated = (last3.length >= 3 && last3.every((v) => v <= 0))
+				|| (plays.length >= 3 && last2.length >= 2 && last2.every((v) => v <= 0));
 
-			const medXp = median(recentXps);
+			const rawMedXp = median(recentXps);
+			const tailMeanXp = last3.length ? (last3.reduce((a, b) => a + Math.max(0, b), 0) / last3.length) : rawMedXp;
+			const tailDecaying = !outdated && recentXps.length >= 4 && rawMedXp > 0 && tailMeanXp < rawMedXp * 0.58;
+			const medXp = tailDecaying ? Math.max(1, Math.round(tailMeanXp * 0.7 + rawMedXp * 0.3)) : rawMedXp;
 			const avgAcc = recentPlays.reduce((a, p) => a + p.acc, 0) / recentPlays.length;
 			const avgMiss = recentPlays.reduce((a, p) => a + p.miss, 0) / recentPlays.length;
 			const avgPp = recentPlays.reduce((a, p) => a + p.pp, 0) / recentPlays.length;
@@ -2976,7 +3847,8 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 				c24NoRt,
 				mbLevel,
 				mbLabel,
-				cliffWarn,
+				cliffWarn: cliffWarn || tailDecaying,
+				tailDecaying,
 				outdated,
 				others: others || "-",
 				medGains,
@@ -3049,8 +3921,98 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		warmupState.minutes = warmShape.minutesAtBar(warmupState.bar);
 	}
 
+	// Latest score full breakdown (filtered to current ruleset; requires real non-MISS hit columns for hasCounts)
+	let latestScoreDetail = null;
+	try {
+		const latestFullRows = await selectSql(
+			`SELECT s.*, x.gains AS __xpGains
+			 FROM score s
+			 LEFT JOIN score_xp x ON x.scoreId = s.id
+			 ${whereChar ? "WHERE s.characterId = ?" : ""}
+			 ORDER BY s.playedAt DESC LIMIT 15`,
+			params,
+		);
+		const lr = latestFullRows.find((cand) => {
+			const bid = Number(cand.beatmapId || 0);
+			let g = null;
+			try { g = cand.__xpGains ? JSON.parse(cand.__xpGains) : null; } catch { /* ignore */ }
+			if (g && typeof g === "object") return rowMatchesRuleset(ruleset, bid, g);
+			const m = metaCache.get(bid);
+			return !m?.keys || m.keys === targetKeys;
+		}) || null;
+		if (lr) {
+			const bid = Number(lr.beatmapId || 0);
+			const meta = metaCache.get(bid);
+			const pickCount = (...keys) => {
+				for (const k of keys) {
+					const v = lr[k];
+					if (v != null && Number.isFinite(Number(v))) return Math.max(0, Math.round(Number(v)));
+				}
+				return 0;
+			};
+			const counts = {
+				DIVINE: pickCount("DIVINE", "divine"),
+				MARVELOUS: pickCount("MARVELOUS", "marvelous", "MAX", "max", "nGeki"),
+				PERFECT: pickCount("PERFECT", "perfect", "300", "n300"),
+				GREAT: pickCount("GREAT", "great", "200", "nKatu", "n200"),
+				GOOD: pickCount("GOOD", "good", "100", "n100"),
+				BAD: pickCount("BAD", "bad", "50", "n50"),
+				MISS: pickCount("MISS", "miss", "nMiss"),
+			};
+			const nonMissJudged = counts.DIVINE + counts.MARVELOUS + counts.PERFECT + counts.GREAT + counts.GOOD + counts.BAD;
+			const hasHitCols = ("MARVELOUS" in lr) || ("PERFECT" in lr) || ("MAX" in lr) || ("marvelous" in lr);
+			const rawAcc = Number(lr.accuracy || 0);
+			latestScoreDetail = {
+				bid,
+				title: meta?.title || `Beatmap #${bid}`,
+				version: meta?.version || "",
+				rate: Math.round(Number(lr.rate || 1) * 100) / 100,
+				mods: normalizeMods(lr.mods || "", false),
+				grade: String(lr.grade || "").toUpperCase(),
+				accuracy: rawAcc > 1.01 ? rawAcc : rawAcc * 100,
+				maxCombo: pickCount("maxCombo", "max_combo", "combo"),
+				pp: Number(lr.pp || 0),
+				playedAt: Number(lr.playedAt || 0),
+				counts,
+				hasCounts: hasHitCols && nonMissJudged > 0,
+			};
+		}
+	} catch {
+		// ignore optional detail query
+	}
+
+	const dailyXpSeries = [...dailyAggMap.values()]
+		.sort((a, b) => a.date.localeCompare(b.date))
+		.map((d) => ({
+			date: d.date,
+			plays: d.plays,
+			fails: d.fails,
+			totalXp: Math.round(d.totalXp),
+			avgAcc: d.accCnt > 0 ? +(d.accSum / d.accCnt).toFixed(2) : 0,
+			bestPp: Math.round(d.bestPp),
+		}));
+
+	const todayKey = fmtLocalDayKey(now);
+	const todayAgg = dailyAggMap.get(todayKey);
+	const snapPp = Number(liveProfile?.pp || ppData?.estTotalPp || 0);
+	const snapRank = Number(liveProfile?.rank || 0);
+	const rawLiveAcc = Number(liveProfile?.accuracy || 0);
+	const normLiveAcc = rawLiveAcc > 0 && rawLiveAcc <= 1.01 ? rawLiveAcc * 100 : rawLiveAcc;
+	const snapAcc = Number(normLiveAcc || ppData?.wacc100 || (todayAgg?.accCnt ? todayAgg.accSum / todayAgg.accCnt : 0));
+	const snapPrestigeSum = skills.reduce((s, sk) => s + Number(liveProfile?.skills?.[sk]?.prestige ?? skillDetails?.[sk]?.prestige ?? 0), 0);
+	const progressSnapshots = upsertProgressSnapshot({
+		date: todayKey,
+		ruleset: "mania7k",
+		pp: snapPp > 0 ? +snapPp.toFixed(1) : 0,
+		rank: snapRank > 0 ? Math.round(snapRank) : 0,
+		avgAcc: snapAcc > 0 ? +snapAcc.toFixed(2) : 0,
+		plays: todayAgg?.plays || 0,
+		totalXp: Math.round(todayAgg?.totalXp || 0),
+		totalPrestige: snapPrestigeSum,
+	});
+
 	return {
-		ruleset,
+		ruleset: "mania7k",
 		skills,
 		immuneSet,
 		characterId,
@@ -3059,6 +4021,11 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		uniqueMaps: uniqueMaps.size,
 		todayCount,
 		latestPlay,
+		latestScoreDetail,
+		playedBidCounts,
+		recentPlayLog: recentPlayBuf,
+		dailyXpSeries,
+		progressSnapshots,
 		livePred: predictLivePlay(host),
 		warmup: warmupState,
 		warmProfile: { staminaUpgrades, warmGenes, shape: warmShape },
@@ -3764,6 +4731,125 @@ function spCalcGeneGain(genetics, gene) {
 		xpPct: (added / nowMult) * 100,
 		perClimaxx: (added / nowMult) / Number(gene.price),
 		overdrivePct: SP_OVD_GENES.has(gene.id) ? 5 * strength : 0,
+	};
+}
+
+function spSimulateGeneticsRing(genetics, fallbackSkills = SKILLS_7K, simPicksInput = null, staminaUpgrades = 0, affordableGenes = []) {
+	const rawRing = Array.isArray(genetics?.skills)
+		? genetics.skills.map((e) => (typeof e === "string" ? e : e?.skill)).filter(Boolean)
+		: [];
+	const ring = rawRing.length >= 3 ? rawRing : (Array.isArray(fallbackSkills) ? fallbackSkills.slice() : SKILLS_7K.slice());
+	const curPicks = Array.isArray(genetics?.picks)
+		? genetics.picks.map((p) => (typeof p === "string" ? p : p?.skill)).filter((sk) => ring.includes(sk))
+		: [];
+	const simPicks = Array.isArray(simPicksInput)
+		? simPicksInput.filter((sk) => ring.includes(sk))
+		: curPicks.slice();
+	const heldArr = Array.isArray(genetics?.genes) ? genetics.genes : [];
+
+	const strengthOf = (picksList, sk) => {
+		const at = ring.indexOf(sk);
+		if (at < 0 || !picksList.length) return 0;
+		const beside = [ring[(at + 1) % ring.length], ring[(at + ring.length - 1) % ring.length]];
+		return picksList.reduce((sum, p) => sum + (p === sk ? 1 : beside.includes(p) ? 0.5 : 0), 0);
+	};
+
+	const warmGenesForPicks = (picksList) => {
+		const findTier = (id) => {
+			const g = heldArr.find((e) => e?.id === id);
+			return g && Number.isFinite(g.tier) ? { tier: Number(g.tier), skill: g.skill || "stamina" } : null;
+		};
+		const eff = (id, per) => {
+			const hit = findTier(id);
+			if (!hit || hit.tier <= 0) return 0;
+			return per * hit.tier * strengthOf(picksList, hit.skill);
+		};
+		return {
+			warmHold: eff("stayWarm", 10),
+			warmRate: eff("quickWarmup", 0.1),
+			restRate: eff("wellRested", 0.1),
+			strainRate: eff("longSets", 0.05),
+		};
+	};
+
+	const nodes = ring.map((sk, idx) => {
+		const curStr = strengthOf(curPicks, sk);
+		const simStr = strengthOf(simPicks, sk);
+		let heldTiers = 0;
+		let xpTiers = 0;
+		let ovdTiers = 0;
+		for (const g of heldArr) {
+			if (g?.skill !== sk) continue;
+			const t = Number(g.tier || 0);
+			heldTiers += t;
+			if (SP_XP_GENES.has(g.id)) xpTiers += t;
+			if (SP_OVD_GENES.has(g.id)) ovdTiers += t;
+		}
+		const curXpMult = 1 + 0.1 * curStr + 0.05 * xpTiers * curStr + 0.05 * heldTiers;
+		const simXpMult = 1 + 0.1 * simStr + 0.05 * xpTiers * simStr + 0.05 * heldTiers;
+		const xpDeltaPct = curXpMult > 0 ? ((simXpMult - curXpMult) / curXpMult) * 100 : 0;
+		const ovdDeltaPct = 5 * ovdTiers * (simStr - curStr);
+		return {
+			idx,
+			skill: sk,
+			isCurPick: curPicks.includes(sk),
+			isSimPick: simPicks.includes(sk),
+			curStr,
+			simStr,
+			strDelta: simStr - curStr,
+			heldTiers,
+			xpTiers,
+			ovdTiers,
+			curXpMult,
+			simXpMult,
+			xpDeltaPct,
+			ovdDeltaPct,
+		};
+	});
+
+	const curWarmGenes = warmGenesForPicks(curPicks);
+	const simWarmGenes = warmGenesForPicks(simPicks);
+	const curShape = spWarmShape(staminaUpgrades, curWarmGenes);
+	const simShape = spWarmShape(staminaUpgrades, simWarmGenes);
+	const curPeakSpan = Math.max(0, curShape.peakTo - curShape.peakFrom);
+	const simPeakSpan = Math.max(0, simShape.peakTo - simShape.peakFrom);
+	const warmImpact = {
+		curPeakSpan,
+		simPeakSpan,
+		peakSpanDeltaMin: simPeakSpan - curPeakSpan,
+		curWarmMin: curShape.curve.warm,
+		simWarmMin: simShape.curve.warm,
+		warmDeltaMin: simShape.curve.warm - curShape.curve.warm,
+		curStrainSavePct: Math.round((curWarmGenes.strainRate || 0) * 100),
+		simStrainSavePct: Math.round((simWarmGenes.strainRate || 0) * 100),
+		changed: Math.abs(simPeakSpan - curPeakSpan) >= 0.5 || Math.abs(simShape.curve.warm - curShape.curve.warm) >= 0.3 || Math.abs((simWarmGenes.strainRate || 0) - (curWarmGenes.strainRate || 0)) >= 0.005,
+	};
+
+	const fakeGenetics = {
+		...(genetics && typeof genetics === "object" ? genetics : {}),
+		skills: ring.map((sk, i) => (genetics?.skills?.[i] && typeof genetics.skills[i] === "object" ? genetics.skills[i] : { skill: sk })),
+		picks: simPicks,
+		genes: heldArr,
+	};
+	const simAffordable = Array.isArray(affordableGenes)
+		? affordableGenes
+				.map((gene, idx) => ({ gene, idx, gain: spCalcGeneGain(fakeGenetics, gene) }))
+				.filter((x) => x.gain)
+				.sort((a, b) => (b.gain.perClimaxx - a.gain.perClimaxx) || (a.idx - b.idx))
+		: [];
+
+	const changedNodes = nodes.filter((n) => Math.abs(n.strDelta) > 0.01 || Math.abs(n.xpDeltaPct) > 0.05);
+	const sameAsLive = curPicks.length === simPicks.length && curPicks.every((p) => simPicks.includes(p));
+	return {
+		ring,
+		curPicks,
+		simPicks,
+		sameAsLive,
+		nodes,
+		changedNodes,
+		warmImpact,
+		topSimGene: simAffordable[0] || null,
+		simAffordable,
 	};
 }
 
@@ -4569,9 +5655,17 @@ function buildOptimalSchedule(data, config) {
 	}
 
 	const budgetSec = Math.max(1800, Number(hours) * 3600);
-	const canUseRT = data.ruleset === "mania7k" && autoRT;
+	const canUseRT = Boolean(autoRT);
 	const durScale = Number(hours) > 12 ? (Number(hours) / 12) : 1;
 	const gapMin = Math.max(0.05, Number(gapSec || 6) / 60);
+
+	const hasAccTarget = chosenSkills.includes("accuracy");
+	const hasFocusTarget = chosenSkills.includes("focus");
+	const precisionSensitive = hasAccTarget || hasFocusTarget;
+	const focusEffLv = spGetFocusEffLevel("mania7k", data.skillDetails);
+	const focusDrift = focusEffLv != null ? spFocusDriftModel(focusEffLv) : null;
+	// Official played.js class y: notes at t <= driftHoldMs have c=0 (zero Focus offset/strain -> 0 Focus XP!)
+	const focusHoldSec = focusDrift ? focusDrift.driftHoldSec : 110;
 
 	// Real player warm-up curve (stamina upgrades + warm genes)
 	const warmGenes = data.warmProfile?.warmGenes || {};
@@ -4582,10 +5676,13 @@ function buildOptimalSchedule(data, config) {
 	const peakSpan = Math.max(10, peakTo - peakFrom);
 
 	// Asymmetric Cold-Hands-Proof Sweet Band inside [peakFrom, peakTo]:
-	// Keep a strong safety cushion above peakFrom (Cold destroys performance) and a clean margin below peakTo.
-	const safeLo = peakFrom + Math.min(28, peakSpan * 0.24);
+	// When Accuracy or Focus is targeted, enforce an elevated high-belly floor so warmth stays pinned at 1.00
+	// (prevents physical unpureness from stealing Accuracy's 50% note branch or dropping below the 99.5% yt gate).
+	const safeLo = precisionSensitive
+		? (peakFrom + Math.min(36, peakSpan * 0.30))
+		: (peakFrom + Math.min(28, peakSpan * 0.24));
 	const safeHi = peakTo - Math.min(24, peakSpan * 0.16);
-	const targetMin = peakFrom + peakSpan * 0.56;
+	const targetMin = peakFrom + peakSpan * (precisionSensitive ? 0.59 : 0.56);
 
 	const resolveStrain = (it, primarySkill) => {
 		if (typeof it.strainShare === "number" && Number.isFinite(it.strainShare)) {
@@ -4596,7 +5693,7 @@ function buildOptimalSchedule(data, config) {
 			};
 		}
 		const sm = estimateMapStrainModel({
-			ruleset: data.ruleset,
+			ruleset: "mania7k",
 			rate: it.rate,
 			effSr: it.effSr || 0,
 			safeSr: data.passStats?.safeSr || 0,
@@ -4609,24 +5706,54 @@ function buildOptimalSchedule(data, config) {
 		return { strainShare: sm.strainShare, strainPerMin: sm.strainPerMin, heatTag: sm.heatTag };
 	};
 
-	// Build candidate pool STRICTLY from tested, non-outdated, positive-XP Pass maps (plays >= 1)
+	// Specialized official-engine affinity weight for Accuracy (99.5% yt gate + HR x1.10) & Focus (t > driftHoldSec + Bt 2..5m)
+	const computeSkillMechMult = (sk, it) => {
+		let m = it.tailDecaying ? 0.62 : 1.0;
+		if (sk === "focus") {
+			const dur = Number(it.effDur || 0);
+			if (dur <= focusHoldSec + 10) m *= 0.22; // dangerously close to 0-XP driftHold floor on next level-up
+			else if (dur <= focusHoldSec + 26) m *= 0.76;
+			else {
+				const activeFocusSec = dur - focusHoldSec;
+				m *= clamp(1.04 + Math.min(150, activeFocusSec) / 420, 1.04, 1.38);
+			}
+			if (it.avgAcc >= 97.2) m *= 1.12;
+			else if (it.avgAcc < 95.2) m *= 0.45; // official xt floor hits 0 near 95% at Focus Lv>=50
+		} else if (sk === "accuracy") {
+			if (it.avgAcc >= 98.4) m *= 1.32;
+			else if (it.avgAcc >= 97.4) m *= 1.16;
+			else if (it.avgAcc < 95.8) m *= 0.52;
+			if (String(it.rawMods || "").includes("HR") && it.avgAcc >= 96.8) m *= 1.12; // official HR x1.10 on Accuracy
+			if (it.effDur >= 150) m *= clamp(1 + (Math.min(300, it.effDur) - 150) / 750, 1.0, 1.20);
+		}
+		return m;
+	};
+
+	// Build candidate pool STRICTLY from tested, non-outdated, positive-XP Pass maps (plays >= 1), deducting 24h c24 Mindblock usage
 	const pool = [];
 	const seenKey = new Set();
+	let c24TrimmedMaps = 0;
+	let focusShortFiltered = 0;
 	for (const sk of chosenSkills) {
 		const isImmune = data.immuneSet.has(sk);
 		const rawCands = (data.rankings[sk] || [])
 			.filter((it) => it.plays >= 1 && !it.outdated && (useMedian ? it.medXp : it.peakXp) > 0)
-			.sort((a, b) => (useMedian ? b.medXpm - a.medXpm : b.peakXpm - a.peakXpm));
+			.sort((a, b) => (useMedian ? b.medXpm * computeSkillMechMult(sk, b) - a.medXpm * computeSkillMechMult(sk, a) : b.peakXpm - a.peakXpm));
 		const seenBid = new Set();
+		const restedBackups = [];
+		let addedForSk = 0;
 		for (const it of rawCands) {
 			if (seenBid.has(it.bid)) continue;
+			if (sk === "focus" && it.effDur <= focusHoldSec + 6 && rawCands.length > 4) {
+				focusShortFiltered++;
+				continue;
+			}
 			seenBid.add(it.bid);
 			const finalMods = (!isImmune && canUseRT)
 				? normalizeMods(it.rawMods, true)
 				: normalizeMods(it.rawMods, false);
 			const key = `${sk}|${it.bid}|${it.rate}|${finalMods}`;
 			if (seenKey.has(key)) continue;
-			seenKey.add(key);
 
 			const baseXp = useMedian ? it.medXp : it.peakXp;
 			const baseCap = sk === "memory"
@@ -4634,10 +5761,17 @@ function buildOptimalSchedule(data, config) {
 				: isImmune
 					? maxPerMapImmune
 					: (canUseRT ? maxPerMapNonImmune : Math.min(3, maxPerMapNonImmune));
-			const cap = Math.max(1, Math.round(baseCap * durScale));
+			const scaledCap = Math.max(1, Math.round(baseCap * durScale));
+			let cap = scaledCap;
+			if (!isImmune && sk !== "memory") {
+				const usedPenalty = canUseRT ? Math.floor(Number(it.c24 || 0) * 0.65) : Number(it.c24NoRt || it.c24 || 0);
+				if (usedPenalty > 0) c24TrimmedMaps++;
+				cap = Math.max(0, scaledCap - usedPenalty);
+				if (it.tailDecaying) cap = Math.min(cap, 2);
+			}
 			const st = resolveStrain(it, sk);
-
-			pool.push({
+			const mechMult = computeSkillMechMult(sk, it);
+			const candEntry = {
 				skill: sk,
 				isImmune,
 				bid: it.bid,
@@ -4647,7 +5781,9 @@ function buildOptimalSchedule(data, config) {
 				mods: finalMods,
 				effDur: Math.max(20, it.effDur + gapSec),
 				rawEffDur: it.effDur,
+				effSr: it.effSr || 0,
 				baseXp,
+				mechMult,
 				medGains: it.medGains || it.peakGains || {},
 				avgAcc: it.avgAcc,
 				avgMiss: it.avgMiss,
@@ -4661,8 +5797,25 @@ function buildOptimalSchedule(data, config) {
 				cap,
 				isHelper: false,
 				helperSkill: sk,
-			});
-			if (seenBid.size >= 30) break;
+			};
+			if (cap <= 0) {
+				restedBackups.push(candEntry);
+				continue;
+			}
+			seenKey.add(key);
+			pool.push(candEntry);
+			addedForSk++;
+			if (seenBid.size >= 34) break;
+		}
+		// Fallback if every single map of this skill was played heavily today: allow top 3 least-fatigued maps for 1 light RT run
+		if (addedForSk === 0 && restedBackups.length > 0) {
+			restedBackups.sort((a, b) => (a.c24 - b.c24) || (b.baseXp - a.baseXp));
+			for (const fb of restedBackups.slice(0, 3)) {
+				const key = `${sk}|${fb.bid}|${fb.rate}|${fb.mods}`;
+				if (seenKey.has(key)) continue;
+				seenKey.add(key);
+				pool.push({ ...fb, cap: 1 });
+			}
 		}
 	}
 
@@ -4671,17 +5824,17 @@ function buildOptimalSchedule(data, config) {
 	let coolerCount = pool.filter((p) => p.strainPerMin <= -0.10).length;
 
 	if (keepPeakWarmup && pool.length) {
-		// 1. High-XP Cooling Helpers: truly low-strain maps (strainPerMin <= -0.18)
-		const coolSources = data.ruleset === "mania4k"
-			? [["accuracy", data.rankings.accuracy || []], ["reading", data.rankings.reading || []], ["memory", data.rankings.memory || []]]
-			: [["ln", data.rankings.ln || []], ["accuracy", data.rankings.accuracy || []], ["focus", data.rankings.focus || []], ["sv", data.rankings.sv || []]];
+		// 1. High-XP Cooling Helpers: prefer Mindblock-immune LN/Memory first, then rested low-strain maps (strainPerMin <= -0.18)
+		const coolSources = [["ln", data.rankings.ln || []], ["memory", data.rankings.memory || []], ["accuracy", data.rankings.accuracy || []], ["focus", data.rankings.focus || []], ["sv", data.rankings.sv || []]];
 		const coolCandidates = [];
 		for (const [srcSk, arr] of coolSources) {
+			const srcImm = data.immuneSet.has(srcSk);
 			for (const it of arr) {
 				if (!(it.plays >= 1 && !it.outdated && it.medXp > 0)) continue;
+				if (!srcImm && Number(it.c24 || 0) >= maxPerMapNonImmune) continue;
 				const st = resolveStrain(it, srcSk);
 				if (st.strainPerMin <= -0.18) {
-					coolCandidates.push({ srcSk, it, st, rankScore: it.medXpm * Math.min(1.5, Math.abs(st.strainPerMin) + 0.5) });
+					coolCandidates.push({ srcSk, it, st, rankScore: it.medXpm * Math.min(1.5, Math.abs(st.strainPerMin) + 0.5) * (srcImm ? 1.25 : 0.85) });
 				}
 			}
 		}
@@ -4692,6 +5845,9 @@ function buildOptimalSchedule(data, config) {
 			seenCool.add(it.bid);
 			const isImm = data.immuneSet.has(srcSk);
 			const finalMods = (!isImm && canUseRT) ? normalizeMods(it.rawMods, true) : normalizeMods(it.rawMods, false);
+			const remCoolCap = isImm
+				? Math.max(2, Math.round(Math.max(12, maxPerMapImmune) * durScale))
+				: Math.max(1, Math.round(maxPerMapNonImmune * durScale) - Math.floor(Number(it.c24 || 0) * 0.65));
 			pool.push({
 				skill: `降温(${SKILL_SHORT[srcSk]?.[0] || srcSk})`,
 				isImmune: isImm,
@@ -4702,7 +5858,9 @@ function buildOptimalSchedule(data, config) {
 				mods: finalMods,
 				effDur: Math.max(20, it.effDur + gapSec),
 				rawEffDur: it.effDur,
+				effSr: it.effSr || 0,
 				baseXp: it.medXp,
+				mechMult: 1.0,
 				medGains: it.medGains || it.peakGains || {},
 				avgAcc: it.avgAcc,
 				avgMiss: it.avgMiss,
@@ -4713,7 +5871,7 @@ function buildOptimalSchedule(data, config) {
 				heatTag: "高XP降温",
 				c24: it.c24,
 				mbLabel: it.mbLabel,
-				cap: Math.max(2, Math.round((isImm ? Math.max(12, maxPerMapImmune) : maxPerMapNonImmune) * durScale)),
+				cap: remCoolCap,
 				isHelper: true,
 				helperType: "cool",
 				helperSkill: srcSk,
@@ -4724,9 +5882,7 @@ function buildOptimalSchedule(data, config) {
 
 		// 2. Real Physical Warming Helpers: genuinely positive physical strain (strainPerMin >= +0.14)
 		// Prioritizes proven Speed / Jacks / Stamina / full-speed LN maps so cold hands CANNOT happen!
-		const heatSources = data.ruleset === "mania4k"
-			? [["speed", data.rankings.speed || []], ["stamina", data.rankings.stamina || []], ["jackspeed", data.rankings.jackspeed || []], ["coordination", data.rankings.coordination || []]]
-			: [["speed", data.rankings.speed || []], ["jacks", data.rankings.jacks || []], ["stamina", data.rankings.stamina || []], ["ln", data.rankings.ln || []]];
+		const heatSources = [["speed", data.rankings.speed || []], ["jacks", data.rankings.jacks || []], ["stamina", data.rankings.stamina || []], ["ln", data.rankings.ln || []]];
 		const heatCandidates = [];
 		for (const [srcSk, arr] of heatSources) {
 			for (const it of arr) {
@@ -4833,14 +5989,73 @@ function buildOptimalSchedule(data, config) {
 	function effectiveDecayForSkill(sk, item, priorUses) {
 		if (sk === "memory") return Math.max(0.25, 1 - priorUses * 0.12);
 		if (data.immuneSet.has(sk)) return 1.0;
-		const totalPlays = item.c24 + priorUses;
-		if (item.mods.includes("RT")) return Math.max(0.45, Math.pow(0.95, totalPlays));
-		return totalPlays <= 2 ? 1.0 : Math.max(0.15, Math.pow(0.74, totalPlays - 2));
+		const totalPlays = Number(item.c24 || 0) + priorUses;
+		if (item.mods.includes("RT")) return totalPlays <= 1 ? 1.0 : Math.max(0.18, Math.pow(0.89, totalPlays - 1));
+		return totalPlays <= 1 ? 1.0 : Math.max(0.10, Math.pow(0.70, totalPlays - 1));
 	}
 
 	function effectiveDecay(item, priorUses) {
 		return effectiveDecayForSkill(item.isHelper ? item.helperSkill : item.skill, item, priorUses);
 	}
+
+	// Phase-2 Anti-Loop Immune Co-Farm Pool: if non-immune maps hit their safe 24h Mindblock caps before filling target hours,
+	// seamlessly fill remaining duration with Mindblock-immune 7K maps (prioritizing ones that also co-produce chosenSkills!)
+	// so game queue looping NEVER re-burns exhausted Acc/Focus maps 4-5x overnight!
+	let phase2Active = false;
+	let paddedImmuneSec = 0;
+	let paddedImmuneRuns = 0;
+	const hasNonImmuneChosen = chosenSkills.some((s) => !data.immuneSet.has(s));
+	const buildPhase2ImmuneCandidates = () => {
+		const immSkills = ["ln", "speed", "jacks", "stamina", "memory"];
+		const existingBids = new Set(pool.filter((p) => !p.isHelper && p.isImmune).map((p) => p.bid));
+		const added = [];
+		for (const isk of immSkills) {
+			const arr = (data.rankings[isk] || [])
+				.filter((it) => it.plays >= 1 && !it.outdated && it.medXp > 0)
+				.sort((a, b) => {
+					const coA = chosenSkills.reduce((s, k) => s + Number(a.medGains?.[k] || 0), 0);
+					const coB = chosenSkills.reduce((s, k) => s + Number(b.medGains?.[k] || 0), 0);
+					return (coB * 3 + b.medXpm) - (coA * 3 + a.medXpm);
+				});
+			let cnt = 0;
+			for (const it of arr) {
+				if (existingBids.has(it.bid)) continue;
+				existingBids.add(it.bid);
+				const st = resolveStrain(it, isk);
+				const coSum = chosenSkills.reduce((s, k) => s + Number(it.medGains?.[k] || 0), 0);
+				added.push({
+					skill: `稳态防刷(${SKILL_SHORT[isk]?.[0] || isk})`,
+					isImmune: true,
+					bid: it.bid,
+					title: it.title,
+					version: it.version,
+					rate: it.rate,
+					mods: normalizeMods(it.rawMods, false),
+					effDur: Math.max(20, it.effDur + gapSec),
+					rawEffDur: it.effDur,
+					effSr: it.effSr || 0,
+					baseXp: it.medXp,
+					mechMult: coSum > 0 ? 1.22 : 1.0,
+					medGains: it.medGains || it.peakGains || {},
+					avgAcc: it.avgAcc,
+					avgMiss: it.avgMiss,
+					avgPp: it.avgPp,
+					strainShare: st.strainShare,
+					strainPerMin: st.strainPerMin,
+					heatDelta: it.heatDelta,
+					heatTag: st.heatTag,
+					c24: it.c24,
+					mbLabel: "免疫防刷",
+					cap: Math.max(4, Math.round(Math.max(12, maxPerMapImmune) * durScale)),
+					isHelper: true,
+					helperType: "pad",
+					helperSkill: isk,
+				});
+				if (++cnt >= 6) break;
+			}
+		}
+		return added;
+	};
 
 	const MAX_NATIVE_ENTRIES = 110; // strictly under oss!idle native 120-entry cap
 	let guard = 0;
@@ -4870,6 +6085,7 @@ function buildOptimalSchedule(data, config) {
 			if (item.isHelper) {
 				if (item.helperType === "cool" && !(needCool || isOverHot)) continue;
 				if (item.helperType === "heat" && !(isCold || needWarm || driftWarm || endLoopGuard)) continue;
+				if (item.helperType === "pad" && !phase2Active) continue;
 			}
 
 			const decay = effectiveDecay(item, used);
@@ -4881,11 +6097,13 @@ function buildOptimalSchedule(data, config) {
 			// Helper base score rises sharply when genuinely needed so primary cooling maps CANNOT override warm-up!
 			const helperBase = item.helperType === "heat"
 				? (isCold ? 1.35 : needWarm ? 1.15 : endLoopGuard ? 0.95 : 0.62)
-				: (isOverHot ? 1.30 : needCool ? 1.05 : 0.55);
+				: item.helperType === "pad"
+					? (0.78 * (item.mechMult || 1))
+					: (isOverHot ? 1.30 : needCool ? 1.05 : 0.55);
 
 			const normXpm = item.isHelper
 				? helperBase * decay
-				: ((item.baseXp * decay) / (item.effDur / 60)) / (skillMaxXpm[item.skill] || 1);
+				: (((item.baseXp * (item.mechMult || 1) * decay) / (item.effDur / 60)) / (skillMaxXpm[item.skill] || 1));
 
 			const balanceFactor = item.isHelper
 				? 1.0
@@ -4954,15 +6172,27 @@ function buildOptimalSchedule(data, config) {
 			}
 		}
 
-		if (!best) break;
+		if (!best) {
+			if (!phase2Active && hasNonImmuneChosen && totalSec < budgetSec * 0.85 && scheduled.length < MAX_NATIVE_ENTRIES - 1) {
+				const padItems = buildPhase2ImmuneCandidates();
+				if (padItems.length) {
+					pool.push(...padItems);
+					phase2Active = true;
+					continue;
+				}
+			}
+			break;
+		}
 		const { item } = best;
 		const usedBefore = mapUses.get(item.bid) || 0;
 
-		// Dynamic repeat scaling (1..6x) to hit target duration cleanly within <= 110 native playlist entries
+		// Dynamic repeat scaling: keep non-immune maps (especially Acc/Focus!) rotating at 1..2x per slot to minimize consecutive Mindblock & cooling drift
 		const slotsLeft = Math.max(1, MAX_NATIVE_ENTRIES - scheduled.length);
 		const secLeft = Math.max(0, budgetSec - totalSec);
 		const targetSlotSec = secLeft / slotsLeft;
-		const maxSlotRep = hours >= 20 ? 6 : 4;
+		const maxSlotRep = (!item.isImmune && !item.isHelper)
+			? (slotsLeft > 20 && precisionSensitive ? 1 : 2)
+			: (hours >= 20 ? 6 : 4);
 		let rep = Math.max(1, Math.min(maxSlotRep, Math.round(targetSlotSec / Math.max(30, item.effDur))));
 		const remCap = Math.max(1, item.cap - usedBefore);
 		rep = Math.min(rep, remCap);
@@ -5068,6 +6298,10 @@ function buildOptimalSchedule(data, config) {
 			heatTag: item.heatTag,
 		});
 		totalSec += slotDur;
+		if (item.helperType === "pad") {
+			paddedImmuneSec += slotDur;
+			paddedImmuneRuns += rep;
+		}
 		if (!item.isHelper) {
 			skillTimeSpent[item.skill] += slotDur;
 		} else if (item.helperSkill && !chosenSkills.includes(item.helperSkill)) {
@@ -5099,6 +6333,11 @@ function buildOptimalSchedule(data, config) {
 		expectedBySkill,
 		mapCount: new Set(scheduled.map((e) => e.bid)).size,
 		peakRatio: totalRuns ? peakSlots / totalRuns : 1,
+		focusHoldSec: Math.round(focusHoldSec),
+		c24TrimmedMaps,
+		focusShortFiltered,
+		paddedImmuneSec,
+		paddedImmuneRuns,
 	};
 }
 
@@ -5697,20 +6936,20 @@ textarea.code-box {
 .legend-item { display: inline-flex; align-items: center; gap: 4px; }
 
 .skill-grid {
-	display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; width: 100%;
+	display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; width: 100%;
 }
 .skill-chip {
-	display: flex; align-items: center; justify-content: space-between; gap: 5px;
-	padding: 5px 8px; border-radius: 7px; text-align: left;
+	display: flex; align-items: center; justify-content: space-between; gap: 3px;
+	padding: 5px 6px; border-radius: 7px; text-align: left;
 	background: var(--bg-elev); border: 1px solid var(--line); color: var(--fg-2);
 }
 .skill-chip:hover { background: var(--bg-ctrl); border-color: var(--line-strong); color: var(--fg-1); }
 .skill-chip.on {
 	background: var(--rose-soft); border-color: rgb(255 64 137 / 55%); color: #fff;
 }
-.skill-chip-main { display: flex; align-items: baseline; gap: 4px; min-width: 0; overflow: hidden; }
-.skill-en { font-size: 11.5px; font-weight: 700; white-space: nowrap; }
-.skill-zh { font-size: 10.5px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.skill-chip-main { display: flex; align-items: baseline; gap: 3px; min-width: 0; overflow: hidden; }
+.skill-en { font-size: 11px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.skill-zh { font-size: 10px; color: var(--fg-3); white-space: nowrap; flex-shrink: 0; }
 .skill-chip.on .skill-zh { color: #ffb3cf; }
 .skill-meta { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .skill-cnt { font-size: 10px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
@@ -5910,6 +7149,276 @@ tbody tr.row-live td { background: rgb(255 64 137 / 8%); }
 .guide-item b { font-size: 12px; color: var(--fg-1); }
 .guide-item span { font-size: 11.5px; color: var(--fg-3); line-height: 1.45; }
 
+/* Floating In-Game HUD Widgets (Judgements / Now Playing / Next Level) */
+.hud-card {
+	position: fixed; z-index: 20; width: 236px; pointer-events: auto;
+	background: linear-gradient(180deg, rgb(20 20 30 / 95%) 0%, rgb(13 13 20 / 96%) 100%);
+	border: 1px solid rgb(255 255 255 / 13%);
+	border-top: 1px solid rgb(255 64 137 / 34%);
+	border-radius: 7px;
+	clip-path: polygon(0 0, 100% 0, 100% calc(100% - 11px), calc(100% - 11px) 100%, 0 100%);
+	box-shadow: 0 14px 36px rgb(0 0 0 / 74%), inset 0 1px 0 rgb(255 255 255 / 6%);
+	backdrop-filter: blur(10px);
+	color: var(--fg-1);
+	transform-origin: top left;
+	user-select: none;
+	transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.hud-card:hover {
+	border-color: rgb(255 255 255 / 22%);
+	border-top-color: rgb(255 64 137 / 62%);
+}
+.hud-card.dragging {
+	border-color: rgb(255 64 137 / 68%);
+	box-shadow: 0 18px 44px rgb(0 0 0 / 84%), 0 0 0 1px rgb(255 64 137 / 26%);
+	transition: none;
+}
+.hud-card.dragging.snapped {
+	border-color: rgb(45 212 160 / 72%);
+	border-top-color: rgb(45 212 160 / 90%);
+	box-shadow: 0 18px 44px rgb(0 0 0 / 84%), 0 0 0 1px rgb(45 212 160 / 34%);
+}
+.hud-card.is-collapsed {
+	clip-path: polygon(0 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%);
+}
+.hud-mini-line {
+	padding: 5px 10px 6px; font-size: 11px; color: var(--fg-2); font-weight: 600;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums;
+}
+.hud-tp-segs {
+	position: relative; display: grid; grid-template-columns: 18fr 22fr 20fr 40fr; gap: 3px;
+	height: 8px; align-items: center; margin: 2px 0;
+}
+.hud-tp-seg {
+	height: 5px; border-radius: 2px; background: rgb(255 255 255 / 9%);
+	transition: background 180ms ease;
+}
+.hud-tp-seg.active-cold { background: rgb(96 165 250 / 55%); }
+.hud-tp-seg.active-warm { background: rgb(245 184 65 / 55%); }
+.hud-tp-seg.active-peak { background: rgb(45 212 160 / 55%); }
+.hud-tp-seg.active-push { background: rgb(251 146 60 / 60%); }
+.hud-tp-seg.active-fat { background: rgb(248 113 113 / 65%); }
+.hud-tp-needle {
+	position: absolute; top: -1px; bottom: -1px; width: 2.5px; border-radius: 2px;
+	background: var(--rose); box-shadow: 0 0 7px rgb(255 64 137 / 85%);
+	transform: translateX(-50%); pointer-events: none;
+}
+
+/* Genetics Ring Switch Simulator (Symmetric 5x2 Grid for 10 7K Skills) */
+.ring-sim-body { padding: 11px 14px 13px; display: flex; flex-direction: column; gap: 10px; }
+.ring-sim-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ring-chip-grid {
+	display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px;
+}
+.adv-caps-row {
+	display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+	padding: 6px 8px; border-radius: 7px; background: rgb(0 0 0 / 26%); border: 1px solid var(--line);
+}
+.mech-hint-strip {
+	padding: 5px 16px; background: rgb(245 184 65 / 7%); border-bottom: 1px solid rgb(245 184 65 / 20%);
+	display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--fg-2);
+}
+.ring-chip {
+	position: relative; display: flex; flex-direction: column; gap: 3px; padding: 7px 9px;
+	border-radius: 8px; border: 1px solid var(--line); background: var(--bg-canvas);
+	color: var(--fg-2); cursor: pointer; text-align: left; transition: all 140ms ease;
+}
+.ring-chip:hover { border-color: var(--line-strong); color: var(--fg-1); }
+.ring-chip.is-pick {
+	background: linear-gradient(180deg, rgb(255 64 137 / 18%), rgb(255 64 137 / 8%));
+	border-color: rgb(255 64 137 / 62%); color: #fff;
+	box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+.ring-chip.is-adj {
+	background: rgb(45 212 160 / 8%);
+	border-color: rgb(45 212 160 / 38%); color: var(--fg-1);
+}
+.ring-chip-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11.5px; font-weight: 700; }
+.ring-chip-sub { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 10px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.ring-delta-up { color: var(--mint); font-weight: 700; }
+.ring-delta-dn { color: #ff7a90; font-weight: 700; }
+.ring-sim-summary {
+	display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+	padding: 8px 10px; border-radius: 8px; background: var(--bg-canvas); border: 1px solid var(--line);
+	font-size: 11.5px; color: var(--fg-2);
+}
+
+/* Settings JSON Migration Panel */
+.cfg-import-box {
+	display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 8px;
+	background: var(--bg-canvas); border: 1px solid var(--line-strong);
+}
+.cfg-import-area {
+	width: 100%; min-height: 74px; max-height: 150px; resize: vertical;
+	padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line);
+	background: var(--bg-ctrl); color: var(--fg-1); font-family: ui-monospace, Consolas, monospace; font-size: 11px;
+	outline: none;
+}
+.cfg-import-area:focus { border-color: rgb(255 64 137 / 55%); }
+
+/* Session XP Bar Chart & Progress Timeline SVG (#4) */
+.chart-wrap {
+	padding: 12px 16px 18px; display: flex; flex-direction: column; gap: 12px;
+	overflow-y: auto; flex: 1; min-height: 0;
+}
+.kpi-row {
+	display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px;
+}
+.kpi-box {
+	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 9px;
+	padding: 9px 12px; display: flex; flex-direction: column; gap: 3px;
+}
+.kpi-k { font-size: 10.5px; color: var(--fg-3); letter-spacing: 0.03em; }
+.kpi-v { font-size: 16px; font-weight: 800; color: var(--fg-1); font-variant-numeric: tabular-nums; }
+.kpi-v.rose { color: #ff8ab7; }
+.kpi-v.mint { color: var(--mint); }
+.kpi-v.gold { color: var(--gold); }
+.svg-card {
+	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 10px;
+	padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+.svg-head {
+	display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.svg-title { font-size: 12px; font-weight: 700; color: var(--fg-1); display: inline-flex; align-items: center; gap: 6px; }
+.svg-readout {
+	font-size: 11px; color: var(--fg-2); font-variant-numeric: tabular-nums;
+	background: var(--bg-canvas); border: 1px solid var(--line); border-radius: 6px;
+	padding: 3px 9px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.svg-canvas { width: 100%; height: 176px; display: block; overflow: visible; }
+.sentinel-dot {
+	width: 7px; height: 7px; border-radius: 999px; background: var(--gold);
+	box-shadow: 0 0 8px rgb(245 184 65 / 90%); flex-shrink: 0;
+}
+.sentinel-toast-badge-danger { background: rgb(248 113 113 / 18%); border-color: rgb(248 113 113 / 45%); color: #fca5a5; }
+.sentinel-toast-badge-warn { background: rgb(245 184 65 / 16%); border-color: rgb(245 184 65 / 45%); color: var(--gold); }
+.sentinel-toast-badge-ok { background: rgb(45 212 160 / 16%); border-color: rgb(45 212 160 / 45%); color: var(--mint); }
+.hud-head {
+	display: flex; align-items: center; justify-content: space-between; gap: 6px;
+	padding: 6px 9px 5px 10px;
+	background: rgb(255 255 255 / 2%);
+	border-bottom: 1px solid rgb(255 255 255 / 6.5%);
+	cursor: grab;
+}
+.hud-head.locked { cursor: default; }
+.hud-card.dragging .hud-head { cursor: grabbing; }
+.hud-title-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.hud-pip {
+	width: 5px; height: 5px; border-radius: 1.5px; background: var(--rose);
+	transform: rotate(45deg); flex-shrink: 0; opacity: 0.85;
+}
+.hud-title {
+	font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
+	color: var(--fg-2);
+}
+.hud-live-dot {
+	width: 6px; height: 6px; border-radius: 999px; background: var(--mint);
+	box-shadow: 0 0 7px rgb(45 212 160 / 85%); flex-shrink: 0;
+}
+.hud-close {
+	width: 18px; height: 18px; border-radius: 4px; border: none; background: transparent;
+	color: var(--fg-3); display: inline-flex; align-items: center; justify-content: center;
+	cursor: pointer; padding: 0; transition: color 120ms ease, background 120ms ease;
+}
+.hud-close:hover { color: #fca5a5; background: rgb(248 113 113 / 15%); }
+.hud-body { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
+.hud-sub {
+	font-size: 11px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.hud-jlist { display: flex; flex-direction: column; gap: 2.5px; font-variant-numeric: tabular-nums; }
+.hud-jitem {
+	position: relative; display: flex; align-items: baseline; justify-content: space-between;
+	padding: 1.5px 5px; border-radius: 3px; overflow: hidden;
+}
+.hud-jbar {
+	position: absolute; inset: 0 auto 0 0; pointer-events: none;
+	border-radius: 3px; opacity: 0.11; transition: width 220ms ease;
+}
+.hud-jname { position: relative; font-size: 10px; font-weight: 800; letter-spacing: 0.06em; }
+.hud-jval { position: relative; font-size: 12px; font-weight: 800; text-align: right; color: var(--fg-1); }
+.hud-divider { height: 1px; background: rgb(255 255 255 / 7%); margin: 2px 0; }
+.hud-foot-row {
+	display: flex; align-items: center; justify-content: space-between; gap: 6px;
+	font-size: 11.5px; color: var(--fg-2); font-variant-numeric: tabular-nums;
+}
+.hud-np-song {
+	font-size: 12.5px; font-weight: 800; color: #fff;
+	white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.hud-pbar {
+	width: 100%; height: 4.5px; border-radius: 999px; background: rgb(255 255 255 / 11%);
+	overflow: hidden;
+}
+.hud-pfill {
+	height: 100%; border-radius: 999px;
+	background: linear-gradient(90deg, #ff4089 0%, #ff82b2 100%);
+	box-shadow: 0 0 8px rgb(255 64 137 / 45%);
+	transition: width 260ms linear;
+}
+.hud-nl-list { display: flex; flex-direction: column; gap: 4px; font-variant-numeric: tabular-nums; }
+.hud-nl-row {
+	display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: baseline;
+	font-size: 11.5px; padding: 1px 0;
+}
+.hud-nl-sk { color: var(--fg-1); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hud-nl-lv { color: var(--fg-3); font-size: 11px; }
+.hud-nl-eta { color: #ff8ab7; font-weight: 800; text-align: right; }
+.hud-nl-eta.is-this-map {
+	color: #ffb3d1; background: rgb(255 64 137 / 16%); border: 1px solid rgb(255 64 137 / 32%);
+	padding: 0 5px; border-radius: 4px; font-size: 10.5px;
+}
+.hud-nl-eta.is-ready { color: var(--mint); }
+.hud-nl-note { font-size: 10.5px; color: var(--fg-3); margin-top: 1px; }
+
+/* Dedicated Settings Center Tab */
+.settings-page {
+	flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px 20px;
+	display: flex; flex-direction: column; gap: 12px;
+}
+.settings-toast {
+	padding: 7px 12px; border-radius: 8px; font-size: 11.5px; font-weight: 600;
+	background: rgb(45 212 160 / 12%); border: 1px solid rgb(45 212 160 / 34%); color: #6ee7b7;
+	display: flex; align-items: center; gap: 7px;
+}
+.settings-banner {
+	padding: 10px 14px; border-radius: 10px;
+	background: linear-gradient(90deg, rgb(255 64 137 / 10%), rgb(25 25 36 / 65%));
+	border: 1px solid rgb(255 64 137 / 24%);
+	display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.settings-grid {
+	display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start;
+}
+.settings-card {
+	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 11px;
+	display: flex; flex-direction: column; overflow: hidden;
+}
+.settings-card-head {
+	padding: 10px 14px; background: rgb(255 255 255 / 2.2%); border-bottom: 1px solid var(--line);
+	display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.settings-card-title { font-size: 12.5px; font-weight: 700; color: var(--fg-1); display: inline-flex; align-items: center; gap: 7px; }
+.settings-card-sub { font-size: 11px; color: var(--fg-3); }
+.settings-card-body { padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 10px; }
+.setting-item {
+	display: flex; align-items: center; justify-content: space-between; gap: 12px;
+	padding-bottom: 8px; border-bottom: 1px solid rgb(255 255 255 / 4.5%);
+}
+.setting-item:last-child { padding-bottom: 0; border-bottom: none; }
+.setting-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.setting-title { font-size: 12px; font-weight: 600; color: var(--fg-1); }
+.setting-desc { font-size: 11px; color: var(--fg-3); line-height: 1.4; }
+.switch-btn {
+	min-width: 56px; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+	border: 1px solid var(--line-strong); background: var(--bg-ctrl); color: var(--fg-3);
+	cursor: pointer; flex-shrink: 0; transition: all 140ms ease;
+}
+.switch-btn.on {
+	background: var(--rose-soft); border-color: rgb(255 64 137 / 55%); color: #ff8ab7;
+}
+.switch-btn:hover { color: #fff; }
+
 /* Responsive Collapse (< 900px) */
 @media (max-width: 900px) {
 	.panel { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
@@ -5919,9 +7428,10 @@ tbody tr.row-live td { background: rgb(255 64 137 / 8%); }
 	.nav-group { flex-direction: row; gap: 4px; }
 	.nav-group-label { display: none; }
 	.nav-btn { width: auto; white-space: nowrap; padding: 5px 9px; }
-	.deck-grid, .io-grid, .guide-grid { grid-template-columns: 1fr; }
+	.deck-grid, .io-grid, .guide-grid, .settings-grid { grid-template-columns: 1fr; }
 	.deck-pane + .deck-pane { padding-left: 0; border-left: none; padding-top: 8px; border-top: 1px solid var(--line); }
 	.skill-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+	.ring-chip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 `;
 
@@ -5949,6 +7459,7 @@ function Icon({ name, size = 14 }) {
 	if (name === "help") return h("svg", p, h("circle", { cx: 8, cy: 8, r: 5.8 }), h("path", { d: "M6.5 6.3a1.6 1.6 0 0 1 3 .6c0 1.1-1.5 1.4-1.5 2.4" }), h("circle", { cx: 8, cy: 11.6, r: 0.5, fill: "currentColor" }));
 	if (name === "close") return h("svg", p, h("path", { d: "M4 4l8 8M12 4l-8 8" }));
 	if (name === "download") return h("svg", p, h("path", { d: "M8 2.5v7.5M5.2 7.5L8 10.3l2.8-2.8M3 13h10" }));
+	if (name === "hud") return h("svg", p, h("rect", { x: 2, y: 2.5, width: 12, height: 11, rx: 1.8 }), h("path", { d: "M9.5 2.5v11M2 6.5h7.5" }));
 	return null;
 }
 
@@ -5972,28 +7483,30 @@ const NAV_GROUPS = [
 	{
 		label: "监控与战报",
 		items: [
-			{ id: "newmaps", icon: "newmaps", label: "新图首测雷达", title: "新下载谱面首测雷达", sub: "监测 #maps 新增谱面，结合当前稳过星数与歌长倍率推荐安全首测倍速" },
-			{ id: "offline", icon: "offline", label: "离线收益战报", title: "离线挂机收益战报", sub: "记录每次关闭至重开游戏期间的累计局数、总 XP 与各技能收益明细" },
+			{ id: "newmaps", icon: "newmaps", label: "雷达与宝藏挖掘", title: "新图首测雷达 & 未打曲库宝藏挖掘", sub: "监测 #maps 新增谱面，并基于 64MB 本地 .osu 物理缓存从全库未打谱面挖掘高潜力粮图与一键摸底单" },
+			{ id: "offline", icon: "offline", label: "战报与演进趋势", title: "单局 XP 柱图 · 实力演进时间轴 · 离线战报", sub: "纯 SVG 实时监控本轮逐局 XP 波动、近 30 天日产 XP/PP/准度演进曲线与离线挂机收益记录" },
+		],
+	},
+	{
+		label: "系统与设置",
+		items: [
+			{ id: "settings", icon: "gear", label: "设置与悬浮窗", title: "设置与常驻 HUD 悬浮窗中心", sub: "定制 Judgements / Now Playing / Next Level / Thermal Pace 悬浮窗、磁性吸附、排程默认参数、.osu 缓存与 JSON 配置迁移" },
 		],
 	},
 ];
 
-function PlannerTab({ data, focusSkillReq, onClearFocusSkill, onPlaylistsChanged, onNotifyAction, onJumpTab }) {
-	const defaultTargets = data.ruleset === "mania7k" ? ["focus", "sv", "memory", "accuracy"] : ["accuracy", "speed", "stamina"];
+function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlaylistsChanged, onNotifyAction, onJumpTab }) {
+	const defaultTargets = ["focus", "sv", "memory", "accuracy"];
 	const [targets, setTargets] = React.useState(() => defaultTargets.filter((s) => data.skills.includes(s)));
-	React.useEffect(() => {
-		setTargets((prev) => {
-			const valid = prev.filter((s) => data.skills.includes(s));
-			return valid.length ? valid : defaultTargets.filter((s) => data.skills.includes(s));
-		});
-	}, [data.ruleset]);
-	const [hours, setHours] = React.useState(12);
-	const [autoRT, setAutoRT] = React.useState(data.ruleset === "mania7k");
-	const [keepPeak, setKeepPeak] = React.useState(true);
+	const initHours = [4, 8, 12, 24].includes(Number(refreshCfg?.defaultPlanHours)) ? Number(refreshCfg.defaultPlanHours) : 12;
+	const [hours, setHours] = React.useState(initHours);
+	const [autoRT, setAutoRT] = React.useState(refreshCfg?.defaultAutoRT !== false);
+	const [keepPeak, setKeepPeak] = React.useState(refreshCfg?.defaultKeepPeak !== false);
 	const [minMaps, setMinMaps] = React.useState(10);
-	const [maxNonImm, setMaxNonImm] = React.useState(6);
-	const [maxImm, setMaxImm] = React.useState(10);
-	const [plName, setPlName] = React.useState("[SkillPilot] 12h Peak Optimal");
+	const [maxNonImm, setMaxNonImm] = React.useState([3, 6, 8].includes(Number(refreshCfg?.defaultMaxNonImm)) ? Number(refreshCfg.defaultMaxNonImm) : 6);
+	const [maxImm, setMaxImm] = React.useState([5, 10, 15, 20].includes(Number(refreshCfg?.defaultMaxImm)) ? Number(refreshCfg.defaultMaxImm) : 10);
+	const [showAdvCaps, setShowAdvCaps] = React.useState(false);
+	const [plName, setPlName] = React.useState(`[SkillPilot] ${initHours}h Peak Optimal`);
 	const [saving, setSaving] = React.useState(false);
 	const [note, setNote] = React.useState(null);
 	const [lastBackupCode, setLastBackupCode] = React.useState("");
@@ -6138,8 +7651,8 @@ function PlannerTab({ data, focusSkillReq, onClearFocusSkill, onPlaylistsChanged
 								},
 								"智能短板",
 							),
-							data.ruleset === "mania7k" && h("button", { className: "btn btn-xs", onClick: () => applyPreset("svmem") }, "SV+Mem"),
-							data.ruleset === "mania7k" && h("button", { className: "btn btn-xs", onClick: () => applyPreset("accfoc") }, "Acc+Focus"),
+							h("button", { className: "btn btn-xs", onClick: () => applyPreset("svmem") }, "SV+Mem"),
+							h("button", { className: "btn btn-xs", onClick: () => applyPreset("accfoc") }, "Acc+Focus"),
 							h("button", { className: "btn btn-xs", onClick: () => applyPreset("immune") }, "仅免疫"),
 							h("button", { className: "btn btn-xs", onClick: () => applyPreset("all") }, "全选"),
 							h("button", { className: "btn btn-xs", onClick: () => applyPreset("clear") }, "清空"),
@@ -6183,12 +7696,11 @@ function PlannerTab({ data, focusSkillReq, onClearFocusSkill, onPlaylistsChanged
 								{ className: `btn btn-xs ${keepPeak ? "btn-active" : ""}`, onClick: () => setKeepPeak((v) => !v), title: "自动穿插升温/降温谱面，使 Warm-up 稳定在 40%~60% Peak 区间" },
 								keepPeak ? "Peak 恒温: 开" : "Peak 恒温: 关",
 							),
-							data.ruleset === "mania7k" &&
-								h(
-									"button",
-									{ className: `btn btn-xs ${autoRT ? "btn-active" : ""}`, onClick: () => setAutoRT((v) => !v) },
-									autoRT ? "自动 RT: 开" : "自动 RT: 关",
-								),
+							h(
+								"button",
+								{ className: `btn btn-xs ${autoRT ? "btn-active" : ""}`, onClick: () => setAutoRT((v) => !v), title: "对受 Mindblock 衰减影响的 7K 谱面自动挂载 RT 随机轨道缓释衰减" },
+								autoRT ? "自动 RT: 开" : "自动 RT: 关",
+							),
 						),
 					),
 					h(
@@ -6198,31 +7710,56 @@ function PlannerTab({ data, focusSkillReq, onClearFocusSkill, onPlaylistsChanged
 							"div",
 							{ className: "seg", title: "目标挂机总时长" },
 							[4, 8, 12, 24].map((hr) =>
-								h("button", { key: hr, className: hours === hr ? "on" : "", onClick: () => setHours(hr) }, `${hr}h`),
+								h(
+									"button",
+									{
+										key: hr,
+										className: hours === hr ? "on" : "",
+										onClick: () => {
+											setHours(hr);
+											setPlName((prev) => /^\[SkillPilot\]\s*\d+h\s+Peak\s+Optimal$/i.test((prev || "").trim()) ? `[SkillPilot] ${hr}h Peak Optimal` : prev);
+										},
+									},
+									`${hr}h`,
+								),
 							),
 						),
 						h(
-							"div",
-							{ className: "seg", title: "最少轮换谱面数量" },
-							[6, 10, 16].map((cnt) =>
-								h("button", { key: cnt, className: minMaps === cnt ? "on" : "", onClick: () => setMinMaps(cnt) }, `≥${cnt}图`),
-							),
-						),
-						h(
-							"div",
-							{ className: "seg", title: "受衰减技能单图次数上限" },
-							[3, 6, 8].map((cap) =>
-								h("button", { key: cap, className: maxNonImm === cap ? "on" : "", onClick: () => setMaxNonImm(cap) }, `衰减≤${cap}`),
-							),
-						),
-						h(
-							"div",
-							{ className: "seg", title: "免疫技能单图次数上限" },
-							[5, 10, 15, 20].map((cap) =>
-								h("button", { key: cap, className: maxImm === cap ? "on" : "", onClick: () => setMaxImm(cap) }, `免疫≤${cap}`),
-							),
+							"button",
+							{
+								className: `btn btn-xs ${showAdvCaps ? "btn-active" : ""}`,
+								onClick: () => setShowAdvCaps((v) => !v),
+								title: "展开或收起轮换图数与单曲防衰减次数上限微调",
+							},
+							`限额: ≥${minMaps}图 · 衰≤${maxNonImm} · 免≤${maxImm} ${showAdvCaps ? "▴" : "▾"}`,
 						),
 					),
+					showAdvCaps &&
+						h(
+							"div",
+							{ className: "adv-caps-row" },
+							h(
+								"div",
+								{ className: "seg", title: "最少轮换谱面数量" },
+								[6, 10, 16].map((cnt) =>
+									h("button", { key: cnt, className: minMaps === cnt ? "on" : "", onClick: () => setMinMaps(cnt) }, `≥${cnt}图`),
+								),
+							),
+							h(
+								"div",
+								{ className: "seg", title: "受衰减技能单图 24h 配额上限（自动扣减今日已刷次数）" },
+								[3, 6, 8].map((cap) =>
+									h("button", { key: cap, className: maxNonImm === cap ? "on" : "", onClick: () => setMaxNonImm(cap) }, `衰减≤${cap}`),
+								),
+							),
+							h(
+								"div",
+								{ className: "seg", title: "免疫技能单图次数上限" },
+								[5, 10, 15, 20].map((cap) =>
+									h("button", { key: cap, className: maxImm === cap ? "on" : "", onClick: () => setMaxImm(cap) }, `免疫≤${cap}`),
+								),
+							),
+						),
 					h(
 						"div",
 						{ className: "ctrl-row" },
@@ -6277,6 +7814,16 @@ function PlannerTab({ data, focusSkillReq, onClearFocusSkill, onPlaylistsChanged
 				deckOpen ? "收起参数" : "展开参数",
 			),
 		),
+		((targets.includes("accuracy") || targets.includes("focus")) || plan.paddedImmuneSec > 0 || plan.c24TrimmedMaps > 0) &&
+			h(
+				"div",
+				{ className: "mech-hint-strip" },
+				h("span", { className: "sdot sdot-mb" }),
+				targets.includes("focus") && h("span", null, `Focus 专项：仅在曲长 >${fmtTime(plan.focusHoldSec || 110)} 后产生偏移收益，已自动优选长曲稳态区${plan.focusShortFiltered > 0 ? `（剔除 ${plan.focusShortFiltered} 首过短临崖图）` : ""}`),
+				targets.includes("accuracy") && h("span", null, `${targets.includes("focus") ? " · " : ""}Acc 专项：锁定高腹地 Peak (100% 发挥) 守护 99.5% 阈值并保留高准 HR×1.1 加成`),
+				plan.c24TrimmedMaps > 0 && h("span", { style: { color: "var(--gold)" } }, ` · 已按近24h游玩扣减 ${plan.c24TrimmedMaps} 张衰减配额`),
+				plan.paddedImmuneSec > 0 && h("span", { style: { color: "var(--mint)" } }, ` · 已用免疫副产图补齐 ${fmtTime(plan.paddedImmuneSec)}（防止歌单过短循环死刷归零）`),
+			),
 		note &&
 			h(
 				"div",
@@ -6367,8 +7914,18 @@ function PlannerTab({ data, focusSkillReq, onClearFocusSkill, onPlaylistsChanged
 	);
 }
 
-function NewMapsTab({ data, chartVersion }) {
+function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) {
 	const rawList = data?.newMaps || [];
+	const [subView, setSubView] = React.useState(() => (rawList.length > 0 ? "new" : "gems"));
+	const [gemSkill, setGemSkill] = React.useState("all");
+	const [gemMaxPlays, setGemMaxPlays] = React.useState(0);
+	const [gemMinPass, setGemMinPass] = React.useState(88);
+	const [savingScout, setSavingScout] = React.useState(false);
+
+	React.useEffect(() => {
+		if (gemSkill !== "all" && !(data?.skills || []).includes(gemSkill)) setGemSkill("all");
+	}, [data?.ruleset, data?.skills, gemSkill]);
+
 	const list = React.useMemo(
 		() => rawList.map((m) => {
 			const meta = metaCache.get(m.bid);
@@ -6382,8 +7939,58 @@ function NewMapsTab({ data, chartVersion }) {
 		}),
 		[rawList, data?.passStats, chartVersion],
 	);
+
+	const isGemsView = subView === "gems";
+	const gemPool = React.useMemo(() => {
+		if (!isGemsView || !data) return null;
+		return buildUnplayedGemPool(data, 5);
+	}, [isGemsView, data, chartVersion]);
+
+	const gemsRes = React.useMemo(() => {
+		if (!isGemsView) return { items: [], totalUnplayed: 0, totalModeled: 0 };
+		return mineUnplayedGems({
+			data,
+			pool: gemPool,
+			targetSkill: gemSkill,
+			maxPlays: gemMaxPlays,
+			minPassPct: gemMinPass,
+			limit: 50,
+		});
+	}, [isGemsView, data, gemPool, gemSkill, gemMaxPlays, gemMinPass]);
+
 	const safeLine = data?.passStats?.safeSr || 0;
 	const modeledCnt = list.filter((x) => x.physModeled).length;
+
+	const writeScoutPlaylist = async () => {
+		const top = gemsRes.items.slice(0, 10);
+		if (!top.length || savingScout) return;
+		setSavingScout(true);
+		try {
+			const skTag = gemSkill === "all" ? "全技能" : (SKILL_SHORT[gemSkill]?.[0] || gemSkill);
+			const entries = top.map((g) => ({ bid: g.bid, rate: g.idealRate, mods: "", repeat: 1 }));
+			const res = await saveNativePlaylist({
+				name: `[SkillPilot] 未打宝藏摸底 (${skTag})`,
+				entries,
+				characterId: data.characterId,
+				ruleset: "mania7k",
+				overwrite: false,
+			});
+			onNotifyAction?.({
+				title: `已生成宝藏摸底歌单「${res.name}」· 重启游戏生效`,
+				body: `已从本地未打曲库中精选 ${res.count} 首高潜力谱面（每首 1 局安全倍速摸底，已落盘 IndexedDB）。重启一次 oss!idle 后在 By Playlist 点开即可首测并录入真实 XP 榜单！`,
+				backupCode: "",
+			});
+			onPlaylistsChanged?.();
+		} catch (e) {
+			onNotifyAction?.({
+				title: "写入宝藏摸底歌单失败",
+				body: e instanceof Error ? e.message : String(e),
+				backupCode: "",
+			});
+		} finally {
+			setSavingScout(false);
+		}
+	};
 
 	return h(
 		"div",
@@ -6391,80 +7998,223 @@ function NewMapsTab({ data, chartVersion }) {
 		h(
 			"div",
 			{ className: "metric-bar" },
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "本轮新增谱面"), h("span", { className: "metric-v v-rose" }, `${list.length} 首`)),
+			h(
+				"div",
+				{ className: "seg", style: { marginRight: "8px" } },
+				[
+					["new", `本轮新图雷达 (${list.length})`],
+					["gems", `未打曲库宝藏挖掘${subView === "gems" ? ` (${gemsRes.items.length})` : ""}`],
+				].map(([id, lbl]) => h("button", { key: id, className: subView === id ? "on" : "", onClick: () => setSubView(id) }, lbl)),
+			),
 			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "当前稳过基准"), h("span", { className: "metric-v v-gold" }, safeLine > 0 ? `★${safeLine.toFixed(2)}` : "待建立")),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, ".osu 物理建模"), h("span", { className: "metric-v v-mint" }, `${modeledCnt}/${list.length} 首`)),
-			h("span", { className: "meta-bar" }, "综合当前稳过星数、本地 .osu 物理血条模拟与 5 分钟黄金歌长倍率，自动计算安全首测倍速"),
+			subView === "new"
+				? h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, ".osu 物理建模"), h("span", { className: "metric-v v-mint" }, `${modeledCnt}/${list.length} 首`))
+				: h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "已建模未打曲库"), h("span", { className: "metric-v v-mint" }, `${gemsRes.totalModeled}/${gemsRes.totalUnplayed} 首`)),
+			h("span", { className: "spacer" }),
+			subView === "gems" &&
+				h(
+					"button",
+					{
+						className: "btn btn-xs btn-primary",
+						disabled: savingScout || !gemsRes.items.length,
+						onClick: writeScoutPlaylist,
+						title: "将当前筛选出的前 10 首高潜力未打谱面写成每首 1 局的安全首测摸底歌单",
+					},
+					savingScout ? "写入中..." : "一键生成 Top 10 摸底歌单",
+				),
 		),
+		subView === "gems" &&
+			h(
+				"div",
+				{ className: "ctrl-bar" },
+				h(
+					"div",
+					{ className: "ctrl-row" },
+					h("span", { className: "ctrl-label" }, "游玩门槛"),
+					h(
+						"div",
+						{ className: "seg" },
+						[[0, "完全未打 (0次)"], [1, "浅尝 (≤1次)"]].map(([n, lbl]) =>
+							h("button", { key: n, className: gemMaxPlays === n ? "on" : "", onClick: () => setGemMaxPlays(n) }, lbl),
+						),
+					),
+					h("span", { className: "ctrl-label", style: { marginLeft: "6px" } }, "安全底线"),
+					h(
+						"div",
+						{ className: "seg" },
+						[[80, "≥80%"], [88, "≥88% 稳健"], [94, "≥94% 极稳"]].map(([p, lbl]) =>
+							h("button", { key: p, className: gemMinPass === p ? "on" : "", onClick: () => setGemMinPass(p) }, lbl),
+						),
+					),
+					h("span", { className: "spacer" }),
+					h("span", { className: "meta-bar" }, "基于 64MB 本地 .osu 物理特征（LN/纵连/SV/和弦/平滑度）× 5分钟长曲倍率挖掘"),
+				),
+				h(
+					"div",
+					{ className: "ctrl-row", style: { flexWrap: "wrap", gap: "4px" } },
+					h("button", { className: `btn btn-xs ${gemSkill === "all" ? "btn-active" : ""}`, onClick: () => setGemSkill("all") }, "全部潜力图"),
+					(data?.skills || []).map((sk) =>
+						h("button", { key: sk, className: `btn btn-xs ${gemSkill === sk ? "btn-active" : ""}`, onClick: () => setGemSkill(sk) }, SKILL_SHORT[sk]?.[0] || sk),
+					),
+				),
+			),
 		h(
 			"div",
 			{ className: "table-wrap" },
-			!list.length
-				? h(
-						"div",
-						{ className: "empty" },
-						h("div", { className: "empty-title" }, "本次会话暂未发现新下载谱面"),
-						h("div", { className: "empty-desc" }, "在游戏 #maps 下载新的 7K / 4K 谱面后，点击右上角「扫描新图」（或等待后台每 2 分钟轻量巡检）即可在此生成首测倍速与准度预测。"),
-					)
-				: h(
-						"table",
-						null,
-						h(
-							"thead",
-							null,
-							h(
-								"tr",
+			subView === "new"
+				? (!list.length
+						? h(
+								"div",
+								{ className: "empty" },
+								h("div", { className: "empty-title" }, "本次会话暂未发现新下载谱面"),
+								h("div", { className: "empty-desc" }, "在游戏 #maps 下载新的 7K 谱面后可点右上角「扫描新图」，或切换到上方「未打曲库宝藏挖掘」直接淘本地未打过的 7K 粮图！"),
+							)
+						: h(
+								"table",
 								null,
-								h("th", { className: "ctr" }, "捕获时间"),
-								h("th", null, "新谱面 / 难度"),
-								h("th", { className: "num" }, "原曲长"),
-								h("th", { className: "ctr" }, "推荐首测 Rate"),
-								h("th", { className: "ctr" }, "首测通关与准度预测"),
-								h("th", { className: "num" }, "有效时长 (倍率)"),
-								h("th", null, "试打定位"),
-							),
-						),
-						h(
-							"tbody",
-							null,
-							list.map((m) => {
-								const st = m.pred?.status;
-								const pCls = st === "pass" ? "pill-pass" : st === "fail" ? "pill-fail" : st === "risk" ? "pill-risk" : "pill-unk";
-								const dCls = st === "pass" ? "sdot-pass" : st === "fail" ? "sdot-fail" : st === "risk" ? "sdot-risk" : "";
-								return h(
-									"tr",
-									{ key: m.bid },
-									h("td", { className: "ctr xp-sub" }, fmtAgo(m.detectedAt)),
+								h(
+									"thead",
+									null,
 									h(
-										"td",
+										"tr",
 										null,
-										h("div", { className: "map-name", title: m.title }, m.title),
+										h("th", { className: "ctr" }, "捕获时间"),
+										h("th", null, "新谱面 / 难度"),
+										h("th", { className: "num" }, "原曲长"),
+										h("th", { className: "ctr" }, "推荐首测 Rate"),
+										h("th", { className: "ctr" }, "首测通关与准度预测"),
+										h("th", { className: "num" }, "有效时长 (倍率)"),
+										h("th", null, "试打定位"),
+									),
+								),
+								h(
+									"tbody",
+									null,
+									list.map((m) => {
+										const st = m.pred?.status;
+										const pCls = st === "pass" ? "pill-pass" : st === "fail" ? "pill-fail" : st === "risk" ? "pill-risk" : "pill-unk";
+										const dCls = st === "pass" ? "sdot-pass" : st === "fail" ? "sdot-fail" : st === "risk" ? "sdot-risk" : "";
+										return h(
+											"tr",
+											{ key: m.bid },
+											h("td", { className: "ctr xp-sub" }, fmtAgo(m.detectedAt)),
+											h(
+												"td",
+												null,
+												h("div", { className: "map-name", title: m.title }, m.title),
+												h(
+													"div",
+													{ className: "map-ver" },
+													`${m.version || `ID:${m.bid}`}${m.sr ? ` · 原★${m.sr.toFixed(2)}` : ""}${!m.physicsTag && m.lnRatio >= 0.35 ? ` · LN ${Math.round(m.lnRatio * 100)}%` : ""}`,
+													m.physicsTag && h("span", { className: "phys-tag" }, m.physicsTag),
+												),
+											),
+											h("td", { className: "num" }, fmtTime(m.dur)),
+											h(
+												"td",
+												{ className: "ctr" },
+												h("span", { className: "pill pill-xp" }, `${m.idealRate.toFixed(2)}x`),
+												m.effSr > 0 && h("div", { className: "xp-sub" }, `等效 ★${m.effSr.toFixed(2)}`),
+											),
+											h(
+												"td",
+												{ className: "ctr" },
+												h("span", { className: `pill ${pCls}`, title: m.pred?.reason || "" }, dCls && h("span", { className: `sdot ${dCls}` }), `${m.pred?.verdict || "待测"}${m.pred?.passRatePct != null ? ` ${m.pred.passRatePct}%` : ""}`),
+												m.pred?.predAcc != null && h("div", { className: "xp-sub" }, `预计 ${m.pred.predAcc.toFixed(1)}% ±${(m.pred.accStd || 1).toFixed(1)}%`),
+											),
+											h("td", { className: "num" }, `${fmtTime(m.effSec)} (${m.lenMult}x)`),
+											h("td", { className: "xp-sub" }, m.hint),
+										);
+									}),
+								),
+							))
+				: (!gemsRes.items.length
+						? h(
+								"div",
+								{ className: "empty" },
+								h("div", { className: "empty-title" }, gemsRes.totalModeled === 0 ? "本地未打曲库尚未完成 .osu 物理建模" : "当前筛选条件下未找到匹配的高潜力粮图"),
+								h("div", { className: "empty-desc" }, gemsRes.totalModeled === 0 ? "请前往「设置与悬浮窗 → 立即全库建模」解析本地 .osu 缓存（64MB 独立库），完成后即可全库挖掘未打宝藏图。" : "可尝试放宽安全底线至 ≥80%、切换「浅尝 (≤1次)」或选择「全部潜力图」。"),
+							)
+						: h(
+								"table",
+								null,
+								h(
+									"thead",
+									null,
+									h(
+										"tr",
+										null,
+										h("th", { className: "ctr" }, "#"),
+										h("th", null, "未打潜力谱面 / 物理特征"),
+										h("th", { className: "ctr" }, "主匹配技能"),
+										h("th", { className: "ctr" }, "安全首测 Rate"),
+										h("th", { className: "ctr" }, "通关与准度预测"),
+										h("th", { className: "num" }, "有效时长 (倍率)"),
+										h("th", { className: "ctr" }, "潜力分"),
+									),
+								),
+								h(
+									"tbody",
+									null,
+									gemsRes.items.map((g, idx) =>
 										h(
-											"div",
-											{ className: "map-ver" },
-											`${m.version || `ID:${m.bid}`}${m.sr ? ` · 原★${m.sr.toFixed(2)}` : ""}${!m.physicsTag && m.lnRatio >= 0.35 ? ` · LN ${Math.round(m.lnRatio * 100)}%` : ""}`,
-											m.physicsTag && h("span", { className: "phys-tag" }, m.physicsTag),
+											"tr",
+											{ key: g.bid },
+											h("td", { className: `ctr rank ${idx < 3 ? `rank-${idx + 1}` : ""}` }, idx + 1),
+											h(
+												"td",
+												null,
+												h("div", { className: "map-name", title: g.title }, g.title, g.playCnt === 0 && h("span", { className: "badge badge-new", style: { marginLeft: "6px" } }, "未打")),
+												h(
+													"div",
+													{ className: "map-ver" },
+													`${g.version || `ID:${g.bid}`}${g.sr ? ` · 原★${g.sr.toFixed(2)}` : ""}`,
+													g.reasonTag && h("span", { className: "phys-tag" }, g.reasonTag),
+												),
+											),
+											h("td", { className: "ctr" }, h("span", { className: "pill pill-xp" }, SKILL_SHORT[g.bestSkill]?.[0] || g.bestSkill)),
+											h(
+												"td",
+												{ className: "ctr" },
+												h("span", { className: "pill" }, `${g.idealRate.toFixed(2)}x NM`),
+												g.effSr > 0 && h("div", { className: "xp-sub" }, `等效 ★${g.effSr.toFixed(2)}`),
+											),
+											h(
+												"td",
+												{ className: "ctr" },
+												h("span", { className: `pill ${g.passRatePct >= 92 ? "pill-pass" : "pill-risk"}`, title: g.pred?.reason || "" }, `${g.passRatePct}% 稳过`),
+												g.pred?.predAcc != null && h("div", { className: "xp-sub" }, `预计 ${g.pred.predAcc.toFixed(1)}%`),
+											),
+											h("td", { className: "num" }, `${fmtTime(g.effSec)} (${g.lenMult}x)`),
+											h("td", { className: "ctr" }, h("span", { className: `pill ${g.gemScore >= 75 ? "pill-pass" : "pill-xp"}` }, `${g.gemScore}`)),
 										),
 									),
-									h("td", { className: "num" }, fmtTime(m.dur)),
-									h(
-										"td",
-										{ className: "ctr" },
-										h("span", { className: "pill pill-xp" }, `${m.idealRate.toFixed(2)}x`),
-										m.effSr > 0 && h("div", { className: "xp-sub" }, `等效 ★${m.effSr.toFixed(2)}`),
-									),
-									h(
-										"td",
-										{ className: "ctr" },
-										h("span", { className: `pill ${pCls}`, title: m.pred?.reason || "" }, dCls && h("span", { className: `sdot ${dCls}` }), `${m.pred?.verdict || "待测"}${m.pred?.passRatePct != null ? ` ${m.pred.passRatePct}%` : ""}`),
-										m.pred?.predAcc != null && h("div", { className: "xp-sub" }, `预计 ${m.pred.predAcc.toFixed(1)}% ±${(m.pred.accStd || 1).toFixed(1)}%`),
-									),
-									h("td", { className: "num" }, `${fmtTime(m.effSec)} (${m.lenMult}x)`),
-									h("td", { className: "xp-sub" }, m.hint),
-								);
-							}),
-						),
-					),
+								),
+							)),
+		),
+	);
+}
+
+function SentinelToast({ alert, pos, onJump, onDismiss }) {
+	if (!alert) return null;
+	const badgeCls = alert.severity === "danger" ? "sentinel-toast-badge-danger" : alert.severity === "warn" ? "sentinel-toast-badge-warn" : "sentinel-toast-badge-ok";
+	return h(
+		"div",
+		{ className: `offline-toast ${pos === "center" ? "pos-center" : "pos-top-right"}`, role: "status", "aria-label": "挂机哨兵提醒" },
+		h(
+			"div",
+			{ className: "toast-head" },
+			h("span", { className: `badge ${badgeCls}` }, alert.badge || "哨兵提醒"),
+			h("span", { className: "toast-title" }, alert.title),
+			h("span", { className: "spacer" }),
+			h("button", { className: "close-btn", onClick: () => onDismiss?.(alert.id), title: "关闭（4小时内不再重复提醒）" }, h(Icon, { name: "close", size: 13 })),
+		),
+		h("div", { className: "toast-sub", style: { margin: "6px 0 10px", lineHeight: 1.5 } }, alert.detail),
+		h(
+			"div",
+			{ className: "toast-actions" },
+			h("button", { className: "btn", onClick: () => onDismiss?.(alert.id) }, "4h 内静音"),
+			alert.jumpTab && h("button", { className: "btn btn-primary", onClick: () => onJump?.(alert.jumpTab, alert.id) }, alert.cta || "前往处理"),
 		),
 	);
 }
@@ -6513,10 +8263,86 @@ function OfflineToast({ summary, pos, onOpenHistory, onDismiss }) {
 }
 
 function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPreviewPopup, onClearHistory }) {
+	const [subView, setSubView] = React.useState("session");
+	const [chartScope, setChartScope] = React.useState("last50");
+	const [hoverBarIdx, setHoverBarIdx] = React.useState(-1);
+	const [hoverDayIdx, setHoverDayIdx] = React.useState(-1);
+
 	const totalSessions = history.length;
 	const totalDur = history.reduce((a, x) => a + (x.durationSec || 0), 0);
 	const totalPlays = history.reduce((a, x) => a + (x.plays || 0), 0);
 	const totalXp = history.reduce((a, x) => a + (x.totalXp || 0), 0);
+
+	const sessionChart = React.useMemo(
+		() => buildSessionChartData(data?.recentPlayLog || [], chartScope, SP_LAUNCH_AT),
+		[data?.recentPlayLog, chartScope],
+	);
+
+	// Merge SQLite 30-day daily XP with saved daily character snapshots for rich Progress Timeline
+	const timelinePoints = React.useMemo(() => {
+		const ruleset = data?.ruleset || "mania7k";
+		const byDate = new Map();
+		for (const d of data?.dailyXpSeries || []) {
+			byDate.set(d.date, {
+				date: d.date,
+				plays: d.plays,
+				fails: d.fails,
+				totalXp: d.totalXp,
+				avgAcc: d.avgAcc,
+				pp: 0,
+				rank: 0,
+				totalPrestige: 0,
+			});
+		}
+		const snaps = (data?.progressSnapshots || loadProgressSnapshots()).filter((s) => s.ruleset === ruleset);
+		for (const s of snaps) {
+			const cur = byDate.get(s.date) || { date: s.date, plays: s.plays || 0, fails: 0, totalXp: s.totalXp || 0, avgAcc: s.avgAcc || 0, pp: 0, rank: 0, totalPrestige: 0 };
+			byDate.set(s.date, {
+				...cur,
+				pp: Number(s.pp || cur.pp || 0),
+				rank: Number(s.rank || cur.rank || 0),
+				avgAcc: Number(s.avgAcc || cur.avgAcc || 0),
+				totalPrestige: Number(s.totalPrestige || cur.totalPrestige || 0),
+				plays: Math.max(cur.plays, Number(s.plays || 0)),
+				totalXp: Math.max(cur.totalXp, Number(s.totalXp || 0)),
+			});
+		}
+		return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
+	}, [data?.dailyXpSeries, data?.progressSnapshots, data?.ruleset]);
+
+	const activeBar = hoverBarIdx >= 0 && hoverBarIdx < sessionChart.bars.length
+		? sessionChart.bars[hoverBarIdx]
+		: sessionChart.bars[sessionChart.bars.length - 1] || null;
+	const activeDay = hoverDayIdx >= 0 && hoverDayIdx < timelinePoints.length
+		? timelinePoints[hoverDayIdx]
+		: timelinePoints[timelinePoints.length - 1] || null;
+
+	const maxBarXp = Math.max(1, ...sessionChart.bars.map((b) => Number(b.totalXp || 0)));
+	const maxDayXp = Math.max(1, ...timelinePoints.map((d) => Number(d.totalXp || 0)));
+	const ppVals = timelinePoints.map((d) => d.pp).filter((v) => v > 0);
+	const accVals = timelinePoints.map((d) => d.avgAcc).filter((v) => v > 0);
+	const usePpLine = ppVals.length >= 2;
+	const lineMin = usePpLine ? Math.min(...ppVals) * 0.985 : (accVals.length ? Math.max(70, Math.min(...accVals) - 1.5) : 85);
+	const lineMax = usePpLine ? Math.max(...ppVals) * 1.015 : (accVals.length ? Math.min(100, Math.max(...accVals) + 1) : 100);
+	const lineSpan = Math.max(0.5, lineMax - lineMin);
+
+	const svgW = 760;
+	const svgH = 166;
+	const padX = 12;
+	const padY = 14;
+	const innerW = svgW - padX * 2;
+	const innerH = svgH - padY * 2;
+
+	const timelinePolyline = timelinePoints
+		.map((pt, i) => {
+			const val = usePpLine ? pt.pp : pt.avgAcc;
+			if (!(val > 0)) return null;
+			const x = padX + (timelinePoints.length <= 1 ? innerW / 2 : (i / (timelinePoints.length - 1)) * innerW);
+			const y = padY + innerH - clamp((val - lineMin) / lineSpan, 0, 1) * innerH;
+			return `${x.toFixed(1)},${y.toFixed(1)}`;
+		})
+		.filter(Boolean)
+		.join(" ");
 
 	return h(
 		"div",
@@ -6524,92 +8350,310 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 		h(
 			"div",
 			{ className: "metric-bar" },
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "结算次数"), h("span", { className: "metric-v" }, `${totalSessions} 次`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "累计离线时长"), h("span", { className: "metric-v" }, fmtDurationLong(totalDur))),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "累计局数"), h("span", { className: "metric-v" }, `${totalPlays} 局`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "累计离线总 XP"), h("span", { className: "metric-v v-gold" }, `+${fmtXP(totalXp)}`)),
-			h("span", { className: "spacer" }),
-			h(
-				"button",
-				{ className: `btn btn-xs ${refreshCfg.offlinePopup ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ offlinePopup: !refreshCfg.offlinePopup }) },
-				refreshCfg.offlinePopup ? "进游自动弹窗: 开" : "进游自动弹窗: 关",
-			),
 			h(
 				"div",
-				{ className: "seg", style: { marginLeft: "6px" } },
-				[["top-right", "右上角"], ["center", "居中"]].map(([p, lbl]) =>
-					h("button", { key: p, className: refreshCfg.popupPos === p ? "on" : "", onClick: () => onUpdateRefreshCfg({ popupPos: p }) }, lbl),
-				),
+				{ className: "seg", style: { marginRight: "8px" } },
+				[
+					["session", "单局 XP 柱图"],
+					["timeline", `演进时间轴 (${timelinePoints.length}天)`],
+					["offline", `离线战报 (${totalSessions})`],
+				].map(([id, lbl]) => h("button", { key: id, className: subView === id ? "on" : "", onClick: () => setSubView(id) }, lbl)),
 			),
-			h("button", { className: "btn btn-xs", style: { marginLeft: "6px" }, onClick: () => onPreviewPopup(history[0] || data?.recentPreview || null) }, "预览弹窗"),
-			h("button", { className: "btn btn-xs", style: { marginLeft: "4px" }, disabled: !history.length, onClick: onClearHistory }, "清空记录"),
+			subView === "session" &&
+				h(
+					"div",
+					{ className: "seg" },
+					[
+						["session", "本次启动"],
+						["last50", "最近 50 局"],
+						["h24", "近 24h"],
+					].map(([sc, lbl]) => h("button", { key: sc, className: chartScope === sc ? "on" : "", onClick: () => { setChartScope(sc); setHoverBarIdx(-1); } }, lbl)),
+				),
+			subView === "offline" &&
+				h(
+					React.Fragment,
+					null,
+					h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "累计离线"), h("span", { className: "metric-v" }, fmtDurationLong(totalDur))),
+					h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "累计局数"), h("span", { className: "metric-v" }, `${totalPlays} 局`)),
+					h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "累计总 XP"), h("span", { className: "metric-v v-gold" }, `+${fmtXP(totalXp)}`)),
+				),
+			h("span", { className: "spacer" }),
+			subView === "offline" &&
+				h(
+					React.Fragment,
+					null,
+					h(
+						"button",
+						{ className: `btn btn-xs ${refreshCfg.offlinePopup ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ offlinePopup: !refreshCfg.offlinePopup }) },
+						refreshCfg.offlinePopup ? "进游弹窗: 开" : "进游弹窗: 关",
+					),
+					h("button", { className: "btn btn-xs", style: { marginLeft: "6px" }, onClick: () => onPreviewPopup(history[0] || data?.recentPreview || null) }, "预览弹窗"),
+					h("button", { className: "btn btn-xs", style: { marginLeft: "4px" }, disabled: !history.length, onClick: onClearHistory }, "清空记录"),
+				),
 		),
-		h(
-			"div",
-			{ className: "table-wrap" },
-			!history.length
-				? h(
+		subView === "session"
+			? h(
+					"div",
+					{ className: "chart-wrap" },
+					h(
 						"div",
-						{ className: "empty" },
-						h("div", { className: "empty-title" }, "暂无离线挂机结算记录"),
-						h("div", { className: "empty-desc" }, "插件每 20 秒自动记录在线心跳。下次关闭游戏超过 1 分钟再重新打开时，将自动汇总期间结算的局数与 XP 并弹出战报。"),
-					)
-				: h(
-						"table",
-						null,
+						{ className: "kpi-row" },
+						h("div", { className: "kpi-box" }, h("span", { className: "kpi-k" }, "统计局数 (含 Fail)"), h("span", { className: "kpi-v" }, `${sessionChart.plays}${sessionChart.fails > 0 ? ` (${sessionChart.fails}F)` : ""}`)),
+						h("div", { className: "kpi-box" }, h("span", { className: "kpi-k" }, "局均产出 / 峰值 XP"), h("span", { className: "kpi-v rose" }, `${fmtXP(sessionChart.avgXp)} · 峰 ${fmtXP(sessionChart.bestXp)}`)),
+						h("div", { className: "kpi-box" }, h("span", { className: "kpi-k" }, "平均准度"), h("span", { className: "kpi-v mint" }, sessionChart.avgAcc > 0 ? `${sessionChart.avgAcc.toFixed(2)}%` : "--%")),
 						h(
-							"thead",
-							null,
+							"div",
+							{ className: "kpi-box" },
+							h("span", { className: "kpi-k" }, "末段 vs 初期效率"),
 							h(
-								"tr",
-								null,
-								h("th", null, "离线时段"),
-								h("th", { className: "num" }, "离开时长"),
-								h("th", { className: "num" }, "完成局数"),
-								h("th", { className: "num" }, "离线总 XP"),
-								h("th", { className: "num" }, "时均效率"),
-								h("th", null, "主要技能收益"),
-								h("th", { className: "ctr" }, "回看"),
+								"span",
+								{ className: `kpi-v ${sessionChart.latestVsFirstPct == null ? "" : sessionChart.latestVsFirstPct >= 0 ? "mint" : "rose"}` },
+								sessionChart.latestVsFirstPct == null ? "-" : `${sessionChart.latestVsFirstPct >= 0 ? "+" : ""}${sessionChart.latestVsFirstPct}%`,
 							),
 						),
+					),
+					h(
+						"div",
+						{ className: "svg-card" },
 						h(
-							"tbody",
-							null,
-							history.map((rec) => {
-								const xph = rec.durationSec >= 60 ? (rec.totalXp / (rec.durationSec / 3600)) : 0;
-								const topSkills = Object.entries(rec.bySkill || {}).slice(0, 5);
-								return h(
-									"tr",
-									{ key: rec.id },
+							"div",
+							{ className: "svg-head" },
+							h("span", { className: "svg-title" }, h("span", { className: "brand-pip" }), "单局总 XP 波动柱状图（玫红=Pass · 暗红底线=Fail）"),
+							h(
+								"span",
+								{ className: "svg-readout" },
+								activeBar
+									? `${fmtDateTime(activeBar.playedAt)} · ${activeBar.title} (${activeBar.rate.toFixed(2)}x) · ${activeBar.passed ? `+${fmtXP(activeBar.totalXp)} XP` : "FAIL"} · ${activeBar.acc.toFixed(1)}%${activeBar.topSkill ? ` · 主 ${SKILL_SHORT[activeBar.topSkill]?.[0] || activeBar.topSkill}` : ""}`
+									: "悬停任意柱体查看单局详情",
+							),
+						),
+						!sessionChart.bars.length
+							? h("div", { className: "empty", style: { padding: "28px 12px" } }, h("div", { className: "empty-desc" }, chartScope === "session" ? "本次启动后尚未产生新局，可切换上方「最近 50 局」或「近 24h」查看历史波动。" : "当前时间窗口暂无游玩记录。"))
+							: h(
+									"svg",
+									{ className: "svg-canvas", viewBox: `0 0 ${svgW} ${svgH}`, preserveAspectRatio: "xMidYMid meet", style: { width: "100%", height: "auto", maxHeight: "184px", display: "block" } },
 									h(
-										"td",
-										null,
-										h("div", { className: "map-name" }, `${fmtDateTime(rec.closedAt)} → ${fmtDateTime(rec.openedAt)}`),
-										rec.topMaps?.length
-											? h("div", { className: "map-ver" }, `主力谱面: ${rec.topMaps[0].title} (${rec.topMaps[0].plays}局)`)
-											: h("div", { className: "map-ver" }, rec.ruleset ? rec.ruleset.toUpperCase() : ""),
-									),
-									h("td", { className: "num" }, fmtDurationLong(rec.durationSec)),
-									h("td", { className: "num" }, `${rec.plays} 局`),
-									h("td", { className: "num xp-main" }, `+${fmtXP(rec.totalXp)}`),
-									h("td", { className: "num" }, xph > 0 ? `${fmtXP(xph)}/h` : "-"),
-									h(
-										"td",
+										"defs",
 										null,
 										h(
-											"div",
-											{ className: "ctrl-row", style: { gap: "4px" } },
-											topSkills.length
-												? topSkills.map(([sk, v]) => h("span", { key: sk, className: "pill pill-xp" }, `${sk} +${fmtXP(v)}`))
-												: h("span", { className: "xp-sub" }, "无正 XP"),
+											"linearGradient",
+											{ id: "spBarGrad", x1: "0", y1: "0", x2: "0", y2: "1" },
+											h("stop", { offset: "0%", stopColor: "#ff66a3" }),
+											h("stop", { offset: "100%", stopColor: "#ff2e7a", stopOpacity: "0.78" }),
 										),
 									),
-									h("td", { className: "ctr" }, h("button", { className: "btn btn-xs", onClick: () => onPreviewPopup(rec) }, "重放弹窗")),
-								);
-							}),
-						),
+									[0.25, 0.5, 0.75, 1].map((g) => {
+										const gy = padY + innerH * (1 - g);
+										return h("line", { key: g, x1: padX, y1: gy, x2: svgW - padX, y2: gy, stroke: "rgba(255,255,255,0.06)", strokeDasharray: "3 4" });
+									}),
+									sessionChart.bars.map((b, i) => {
+										const n = sessionChart.bars.length;
+										const slotW = innerW / Math.max(1, n);
+										const barW = Math.max(4, Math.min(22, slotW - 3));
+										const bx = padX + i * slotW + (slotW - barW) / 2;
+										const bh = b.passed ? Math.max(4, (Number(b.totalXp || 0) / maxBarXp) * innerH) : 10;
+										const by = padY + innerH - bh;
+										const isHot = i === hoverBarIdx;
+										return h("rect", {
+											key: `${b.playedAt}-${i}`,
+											x: bx.toFixed(1),
+											y: by.toFixed(1),
+											width: barW.toFixed(1),
+											height: bh.toFixed(1),
+											rx: 2,
+											fill: !b.passed ? "rgba(248,113,113,0.48)" : "url(#spBarGrad)",
+											stroke: isHot ? "#ffffff" : (!b.passed ? "#f87171" : "none"),
+											strokeWidth: isHot ? 1.4 : 0.8,
+											opacity: hoverBarIdx >= 0 && !isHot ? 0.52 : 1,
+											style: { cursor: "pointer" },
+											onMouseEnter: () => setHoverBarIdx(i),
+										});
+									}),
+								),
 					),
-		),
+				)
+			: subView === "timeline"
+				? h(
+						"div",
+						{ className: "chart-wrap" },
+						h(
+							"div",
+							{ className: "svg-card" },
+							h(
+								"div",
+								{ className: "svg-head" },
+								h("span", { className: "svg-title" }, h("span", { className: "brand-pip" }), `近 ${timelinePoints.length} 天实力演进双轨图（玫红柱=日总 XP · 翡翠折线=${usePpLine ? "总 PP" : "日均准度 %"}）`),
+								h(
+									"span",
+									{ className: "svg-readout" },
+									activeDay
+										? `${activeDay.date} · ${activeDay.plays}局 · +${fmtXP(activeDay.totalXp)} XP${activeDay.pp > 0 ? ` · ${Math.round(activeDay.pp)}pp` : ""}${activeDay.avgAcc > 0 ? ` · 均准 ${activeDay.avgAcc.toFixed(2)}%` : ""}${activeDay.rank > 0 ? ` · #${activeDay.rank}` : ""}`
+										: "每日自动落盘快照，换机可通过 JSON 迁移包完整保留",
+								),
+							),
+							!timelinePoints.length
+								? h("div", { className: "empty", style: { padding: "24px 12px" } }, h("div", { className: "empty-desc" }, "近 30 天暂无 SQLite 战绩或每日快照数据。"))
+								: h(
+										"svg",
+										{ className: "svg-canvas", viewBox: `0 0 ${svgW} ${svgH}`, preserveAspectRatio: "xMidYMid meet", style: { width: "100%", height: "auto", maxHeight: "184px", display: "block" } },
+										[0.25, 0.5, 0.75, 1].map((g) => {
+											const gy = padY + innerH * (1 - g);
+											return h("line", { key: g, x1: padX, y1: gy, x2: svgW - padX, y2: gy, stroke: "rgba(255,255,255,0.06)", strokeDasharray: "3 4" });
+										}),
+										timelinePoints.map((pt, i) => {
+											const n = timelinePoints.length;
+											const slotW = innerW / Math.max(1, n);
+											const barW = Math.max(6, Math.min(26, slotW - 5));
+											const bx = padX + i * slotW + (slotW - barW) / 2;
+											const bh = Math.max(3, (Number(pt.totalXp || 0) / maxDayXp) * innerH * 0.85);
+											const by = padY + innerH - bh;
+											const isHot = i === hoverDayIdx;
+											return h("rect", {
+												key: pt.date,
+												x: bx.toFixed(1),
+												y: by.toFixed(1),
+												width: barW.toFixed(1),
+												height: bh.toFixed(1),
+												rx: 2,
+												fill: isHot ? "rgba(255,64,137,0.72)" : "rgba(255,64,137,0.34)",
+												style: { cursor: "pointer" },
+												onMouseEnter: () => setHoverDayIdx(i),
+											});
+										}),
+										timelinePolyline &&
+											h("polyline", {
+												fill: "none",
+												stroke: "#2dd4a0",
+												strokeWidth: 2.2,
+												strokeLinecap: "round",
+												strokeLinejoin: "round",
+												points: timelinePolyline,
+											}),
+										timelinePoints.map((pt, i) => {
+											const val = usePpLine ? pt.pp : pt.avgAcc;
+											if (!(val > 0)) return null;
+											const cx = padX + (timelinePoints.length <= 1 ? innerW / 2 : (i / (timelinePoints.length - 1)) * innerW);
+											const cy = padY + innerH - clamp((val - lineMin) / lineSpan, 0, 1) * innerH;
+											return h("circle", {
+												key: `pt-${pt.date}`,
+												cx: cx.toFixed(1),
+												cy: cy.toFixed(1),
+												r: i === hoverDayIdx ? 4.5 : 2.8,
+												fill: i === hoverDayIdx ? "#fff" : "#2dd4a0",
+												stroke: "#0d0d12",
+												strokeWidth: 1.2,
+												style: { cursor: "pointer" },
+												onMouseEnter: () => setHoverDayIdx(i),
+											});
+										}),
+									),
+						),
+						timelinePoints.length > 0 &&
+							h(
+								"div",
+								{ className: "gene-card" },
+								h(
+									"table",
+									null,
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "日期"),
+											h("th", { className: "num" }, "当日局数"),
+											h("th", { className: "num" }, "当日总 XP"),
+											h("th", { className: "num" }, "均准度"),
+											h("th", { className: "num" }, "快照总 PP"),
+											h("th", { className: "ctr" }, "全服排名 / 总转生"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										timelinePoints.slice().reverse().slice(0, 14).map((pt) =>
+											h(
+												"tr",
+												{ key: pt.date },
+												h("td", { className: "map-name" }, pt.date),
+												h("td", { className: "num" }, `${pt.plays} 局${pt.fails > 0 ? ` (${pt.fails}F)` : ""}`),
+												h("td", { className: "num xp-main" }, `+${fmtXP(pt.totalXp)}`),
+												h("td", { className: "num mint-main" }, pt.avgAcc > 0 ? `${pt.avgAcc.toFixed(2)}%` : "-"),
+												h("td", { className: "num" }, pt.pp > 0 ? `${Math.round(pt.pp).toLocaleString()}pp` : "-"),
+												h("td", { className: "ctr xp-sub" }, `${pt.rank > 0 ? `#${pt.rank}` : "-"}${pt.totalPrestige > 0 ? ` · P总 ${pt.totalPrestige}` : ""}`),
+											),
+										),
+									),
+								),
+							),
+					)
+				: h(
+						"div",
+						{ className: "table-wrap" },
+						!history.length
+							? h(
+									"div",
+									{ className: "empty" },
+									h("div", { className: "empty-title" }, "暂无离线挂机结算记录"),
+									h("div", { className: "empty-desc" }, "插件每 20 秒自动记录在线心跳。下次关闭游戏超过 1 分钟再重新打开时，将自动汇总期间结算的局数与 XP 并弹出战报。"),
+								)
+							: h(
+									"table",
+									null,
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											h("th", null, "离线时段"),
+											h("th", { className: "num" }, "离开时长"),
+											h("th", { className: "num" }, "完成局数"),
+											h("th", { className: "num" }, "离线总 XP"),
+											h("th", { className: "num" }, "时均效率"),
+											h("th", null, "主要技能收益"),
+											h("th", { className: "ctr" }, "回看"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										history.map((rec) => {
+											const xph = rec.durationSec >= 60 ? (rec.totalXp / (rec.durationSec / 3600)) : 0;
+											const topSkills = Object.entries(rec.bySkill || {}).slice(0, 5);
+											return h(
+												"tr",
+												{ key: rec.id },
+												h(
+													"td",
+													null,
+													h("div", { className: "map-name" }, `${fmtDateTime(rec.closedAt)} → ${fmtDateTime(rec.openedAt)}`),
+													rec.topMaps?.length
+														? h("div", { className: "map-ver" }, `主力谱面: ${rec.topMaps[0].title} (${rec.topMaps[0].plays}局)`)
+														: h("div", { className: "map-ver" }, rec.ruleset ? rec.ruleset.toUpperCase() : ""),
+												),
+												h("td", { className: "num" }, fmtDurationLong(rec.durationSec)),
+												h("td", { className: "num" }, `${rec.plays} 局`),
+												h("td", { className: "num xp-main" }, `+${fmtXP(rec.totalXp)}`),
+												h("td", { className: "num" }, xph > 0 ? `${fmtXP(xph)}/h` : "-"),
+												h(
+													"td",
+													null,
+													h(
+														"div",
+														{ className: "ctrl-row", style: { gap: "4px" } },
+														topSkills.length
+															? topSkills.map(([sk, v]) => h("span", { key: sk, className: "pill pill-xp" }, `${sk} +${fmtXP(v)}`))
+															: h("span", { className: "xp-sub" }, "无正 XP"),
+													),
+												),
+												h("td", { className: "ctr" }, h("button", { className: "btn btn-xs", onClick: () => onPreviewPopup(rec) }, "重放弹窗")),
+											);
+										}),
+									),
+								),
+					),
 	);
 }
 
@@ -6882,8 +8926,8 @@ function GuideModal({ onClose }) {
 				"div",
 				{ className: "guide-head" },
 				h("span", { className: "brand-pip" }),
-				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.5.0"),
+				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
+				h("span", { className: "badge badge-new" }, "v2.9.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -6904,26 +8948,26 @@ function GuideModal({ onClose }) {
 					h(
 						"div",
 						{ className: "guide-item" },
-						h("b", null, "Peak 智能编排 & 歌单库（挂机核心）"),
-						h("span", null, "基于官方 0–420m 热身/疲劳曲线与耐力基因闭环控温：自动识别慢速/非物理降温图防冷手、支持 4–24h 排程、点「智能短板」按官方 Et 收益斜率自动勾选最高回报短板，支持全技能（含 LN）联动统计与 SPPL1 分享码导入导出。"),
+						h("b", null, "Peak 智能编排 & Acc/Focus 防衰减引擎（7K 专属）"),
+						h("span", null, "专为 7K Mania 打造：基于官方 0–420m 热身曲线与 played.js 底层公式，针对 Focus（>driftHoldSec 有效产 XP 窗口）与 Accuracy（99.5% 阈值 + HR×1.1 + 100% 高腹地恒温）专项排程；自动扣减近 24h 已刷 c24 配额、隔离临崖 0XP 图，并在短池时自动补齐免疫副产图防循环死刷。"),
 					),
 					h(
 						"div",
 						{ className: "guide-item" },
-						h("b", null, "技能与基因（转生顾问 & 热身稳态 ETA）"),
-						h("span", null, "对任意实时队列/已保存歌单逐局模拟热身稳态（自动计入 Fatigue 物理 XP 折损至 5% 与 Cold fR 降效）；内置「智能转生顾问」与 Et 90/110 拐点标尺，防止误转 Focus 等吃 Mindblock 的准度底座，并实时输出「准度瓶颈诊断」。"),
+						h("b", null, "技能与基因（转生顾问 & 基因环切树模拟器）"),
+						h("span", null, "对任意实时队列/已保存歌单逐局模拟热身稳态；内置「智能转生顾问」、Et 90/110 拐点标尺与「准度瓶颈诊断」；基因页新增只读「基因环切树模拟器」，零改动预演切点后的 1.0x/0.5x 辐射、XP/Overdrive 变动、Stamina 热身曲线与 Climaxx ROI。"),
 					),
 					h(
 						"div",
 						{ className: "guide-item" },
-						h("b", null, "歌单体检 & PP/Acc 冲榜（物理建模 + 漂移防线）"),
-						h("span", null, "64MB 独立 .osu 物理缓存 + 序列热身 fR 发挥折损 + 官方 Focus 长曲漂移稳态时长（driftHoldSec）联动：体检页提前标出冷手/疲劳/长曲飘准翻车点，冲榜页自动剔除 HR 并优先推荐稳态时长内的高收益谱面。"),
+						h("b", null, "常驻 HUD 悬浮窗进阶 & JSON 配置迁移"),
+						h("span", null, "支持 Judgements / Now Playing / Next Level 及可选第 4 张 Thermal Pace（热身与疲劳时钟预测）悬浮卡；拖拽自带屏幕边缘与卡片间磁性吸附，双击标题栏可一键折叠为单行迷你胶囊；设置页支持全局配置与备份箱一键导出/导入 JSON 迁移包。"),
 					),
 					h(
 						"div",
 						{ className: "guide-item" },
-						h("b", null, "新图雷达、离线战报 & 边缘吸附悬浮球"),
-						h("span", null, "自动监测 #maps 新图并推算安全首测倍速；记录关游至重开期间离线总收益；桌面悬浮球支持拖拽贴靠左右屏幕边缘自动缩进并显示当曲倒计时。随时按 Ctrl + Shift + K 呼出/收起，Esc 关闭。"),
+						h("b", null, "未打曲库宝藏挖掘、SVG 演进图 & 挂机哨兵"),
+						h("span", null, "在「雷达与宝藏挖掘」直接从 64MB 本地 .osu 缓存淘未打高产粮图并一键生成 Top 10 摸底单；在「战报与演进趋势」查看本轮逐局 XP 柱图与 30 天双轨成长曲线；开启挂机哨兵后，热身逼近疲劳或连败 ≥3 局时自动轻提醒（4h 防打扰冷却）。"),
 					),
 				),
 				h(
@@ -7755,7 +9799,7 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 }
 
 // ─── Dedicated Skills, Prestige & Genes (Climaxx / Overdrive) Tab (Carbon v2.0.0 UI) ───
-function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
+function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfileSynced }) {
 	const skills = data?.skills || SKILLS_7K;
 	const [subView, setSubView] = React.useState("eta"); // eta | genes
 	const [goalMode, setGoalMode] = React.useState("prestige"); // next | prestige | target
@@ -8098,15 +10142,52 @@ function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
 	const totalHourlyXp = etaRows.reduce((s, r) => s + r.rateH, 0);
 	const fastestEta = etaRows.filter((r) => r.needXp > 0 && Number.isFinite(r.etaH)).sort((a, b) => a.etaH - b.etaH)[0];
 	const activeGenetics = liveState?.genetics || apiProfile?.genetics || null;
+	const liveRingPicks = React.useMemo(() => {
+		const raw = Array.isArray(activeGenetics?.picks) ? activeGenetics.picks : [];
+		return raw.map((p) => (typeof p === "string" ? p : p?.skill)).filter(Boolean);
+	}, [activeGenetics]);
+	const [simPicksState, setSimPicksState] = React.useState(null);
+	const [simSlotCap, setSimSlotCap] = React.useState(0);
+	const [showRingSim, setShowRingSim] = React.useState(true);
+	React.useEffect(() => {
+		setSimPicksState(null);
+		setSimSlotCap(0);
+	}, [data?.ruleset, data?.characterId]);
+	const effectiveSlotCap = simSlotCap > 0 ? simSlotCap : Math.max(1, liveRingPicks.length || 1);
+	const effectiveSimPicks = simPicksState !== null ? simPicksState : liveRingPicks;
+	const ringSim = React.useMemo(
+		() => spSimulateGeneticsRing(
+			activeGenetics,
+			skills,
+			effectiveSimPicks,
+			Number(mergedSkills?.stamina?.upgrades || 0),
+			Array.isArray(liveState?.genes) ? liveState.genes : [],
+		),
+		[activeGenetics, skills, effectiveSimPicks, mergedSkills?.stamina?.upgrades, liveState?.genes],
+	);
+	const toggleSimRingPick = (sk) => {
+		setSimPicksState((prev) => {
+			const base = prev !== null ? prev.slice() : liveRingPicks.slice();
+			const idx = base.indexOf(sk);
+			if (idx >= 0) {
+				base.splice(idx, 1);
+				return base;
+			}
+			const cap = Math.max(1, effectiveSlotCap);
+			while (base.length >= cap) base.shift();
+			base.push(sk);
+			return base;
+		});
+	};
 	const accDiag = React.useMemo(
 		() => spDiagnoseAccBottleneck({
 			ruleset: data?.ruleset || "mania7k",
 			skills,
 			mergedSkills,
-			warmup: apiProfile?.warmup || data?.warmup,
+			warmup: liveWarmup?.live ? liveWarmup : (apiProfile?.warmup || data?.warmup),
 			warmProfile: { shape: skillThermalCtx.shape, warmGenes: skillThermalCtx.warmGenes },
 		}),
-		[data?.ruleset, skills, mergedSkills, apiProfile?.warmup, data?.warmup, skillThermalCtx],
+		[data?.ruleset, skills, mergedSkills, liveWarmup, apiProfile?.warmup, data?.warmup, skillThermalCtx],
 	);
 
 	return h(
@@ -8146,7 +10227,7 @@ function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
 					{ className: "seg" },
 					[
 						["eta", "技能升级与转生 ETA"],
-						["genes", `基因 Genes 顾问 (${genesAnalysis.affordable.length})`],
+						["genes", `基因顾问 (${genesAnalysis.affordable.length})`],
 					].map(([id, lbl]) => h("button", { key: id, className: subView === id ? "on" : "", onClick: () => setSubView(id) }, lbl)),
 				),
 				subView === "eta" &&
@@ -8155,14 +10236,14 @@ function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
 						{ className: "seg", title: "选择倒计时目标：下一级 / 转生门槛 (100+P) / 自定义目标等级" },
 						[
 							["next", "下一级"],
-							["prestige", "转生 Prestige"],
-							["target", "目标等级"],
+							["prestige", "转生"],
+							["target", "目标级"],
 						].map(([id, lbl]) => h("button", { key: id, className: goalMode === id ? "on" : "", onClick: () => setGoalMode(id) }, lbl)),
 					),
 				subView === "eta" && goalMode === "target" &&
 					h("input", {
 						className: "inp",
-						style: { width: "68px", padding: "4px 8px" },
+						style: { width: "64px", padding: "4px 7px" },
 						type: "number",
 						min: 1,
 						max: 5000,
@@ -8171,50 +10252,48 @@ function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
 						onChange: (e) => setTargetLvStr(e.target.value),
 						title: "自定义目标等级",
 					}),
+				subView === "eta" &&
+					h(
+						"select",
+						{
+							value: paceSrc,
+							onMouseDown: grabFocus,
+							onChange: (e) => setPaceSrc(e.target.value),
+							title: `选择用于预测耗时（ETA）的 XP/h 基准（当前：${paceInfo.label}）`,
+							style: { maxWidth: "185px" },
+						},
+						h("option", { value: "queue" }, liveQueue ? `基准: 实时队列 (${liveQueue.entries.length}首)` : "基准: 实时队列"),
+						h("option", { value: "h1" }, "基准: 近 1h 实测"),
+						h("option", { value: "h24" }, "基准: 近 24h 均值"),
+						h("option", { value: "session" }, "基准: 本次会话"),
+						h("option", { value: "playlist" }, "基准: 已保存歌单"),
+					),
+				subView === "eta" && paceSrc === "playlist" && playlists.length > 0 &&
+					h(
+						"select",
+						{
+							value: selPlId,
+							onMouseDown: grabFocus,
+							onChange: (e) => setSelPlId(e.target.value),
+							title: "选择任意已保存歌单估算其挂机转生耗时",
+							style: { maxWidth: "190px" },
+						},
+						playlists.map((p) => h("option", { key: p.id, value: String(p.id) }, `${p.name} (${p.entries?.length || 0}首)`)),
+					),
 				h("span", { className: "spacer" }),
 				apiProfile &&
 					h(
 						"span",
 						{ className: "sync-pill", title: `已接入实时角色快照 (${apiProfile.rawMe ? "host.api.me" : "Public /v1/"})` },
 						h("span", { className: "sdot sdot-pass" }),
-						apiProfile.rawMe ? "实时 SDK 已同步" : "公开档案已同步",
+						apiProfile.rawMe ? "SDK 已同步" : "档案已同步",
 					),
 				h(
 					"button",
 					{ className: "btn", disabled: syncing, onClick: doSyncApi, title: "通过 host.api.me 与公开角色接口同步最新精准等级、热身状态、Overdrive 与基因数据" },
-					syncing ? "同步中..." : apiProfile ? "刷新角色精度" : "联网同步精度",
+					syncing ? "同步中..." : apiProfile ? "刷新精度" : "联网同步",
 				),
 			),
-			subView === "eta" &&
-				h(
-					"div",
-					{ className: "ctrl-row" },
-					h("span", { className: "ctrl-label" }, "速度基准"),
-					h(
-						"div",
-						{ className: "seg", title: "选择用于预测耗时（ETA）的 XP/h 来源" },
-						[
-							["queue", liveQueue ? `实时队列 (${liveQueue.entries.length})` : "实时队列"],
-							["h1", "近 1h 实测"],
-							["h24", "近 24h 均值"],
-							["session", "本次会话"],
-							["playlist", "已保存歌单"],
-						].map(([id, lbl]) => h("button", { key: id, className: paceSrc === id ? "on" : "", onClick: () => setPaceSrc(id) }, lbl)),
-					),
-					paceSrc === "playlist" && playlists.length > 0 &&
-						h(
-							"select",
-							{
-								className: "sel",
-								value: selPlId,
-								onChange: (e) => setSelPlId(e.target.value),
-								title: "选择任意已保存歌单估算其挂机转生耗时",
-							},
-							playlists.map((p) => h("option", { key: p.id, value: String(p.id) }, `${p.name} (${p.entries?.length || 0}首)`)),
-						),
-					h("span", { className: "spacer" }),
-					h("span", { className: "meta-bar" }, `当前基准：${paceInfo.label}`),
-				),
 		),
 		syncErr &&
 			h("div", { className: "notice-strip err" }, h("span", { className: "status-err" }, syncErr)),
@@ -8419,6 +10498,148 @@ function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
 							h(
 								"div",
 								{ className: "gene-card-head" },
+								h(
+									"span",
+									{ className: "gene-card-title" },
+									h("span", { className: "brand-pip" }),
+									"7K 基因环（Genetics Ring）切树模拟器",
+									h("span", { className: "badge" }, `${ringSim.simPicks.length}/${effectiveSlotCap} 槽位`),
+								),
+								h(
+									"div",
+									{ style: { display: "flex", alignItems: "center", gap: "8px" } },
+									h("span", { className: "gene-card-sub" }, "选点 ×1.0 · 左右相邻各 ×0.5"),
+									h("button", { className: "btn btn-xs", onClick: () => setShowRingSim((v) => !v) }, showRingSim ? "收起" : "展开"),
+								),
+							),
+							showRingSim &&
+							h(
+								"div",
+								{ className: "ring-sim-body" },
+								h(
+									"div",
+									{ className: "ring-sim-bar" },
+									h(
+										"span",
+										{ style: { fontSize: "11px", color: "var(--fg-3)" } },
+										ringSim.curPicks.length
+											? `当前实装：${ringSim.curPicks.map((s) => SKILL_SHORT[s]?.[0] || s).join(" + ")}`
+											: "当前未读取到实装选点（可自由点击下方技能预演切树）",
+									),
+									h("span", { className: "spacer" }),
+									h("span", { style: { fontSize: "11px", color: "var(--fg-3)" } }, "模拟槽位"),
+									h(
+										"div",
+										{ className: "seg" },
+										[1, 2, 3].map((n) =>
+											h(
+												"button",
+												{
+													key: n,
+													className: effectiveSlotCap === n ? "on" : "",
+													onClick: () => {
+														setSimSlotCap(n);
+														setSimPicksState((prev) => {
+															const cur = prev !== null ? prev.slice() : liveRingPicks.slice();
+															return cur.slice(-n);
+														});
+													},
+												},
+												`${n}槽`,
+											),
+										),
+									),
+									!ringSim.sameAsLive &&
+										h(
+											"button",
+											{
+												className: "btn btn-xs",
+												onClick: () => { setSimPicksState(null); setSimSlotCap(0); },
+											},
+											"还原当前实装",
+										),
+								),
+								h(
+									"div",
+									{ className: "ring-chip-grid" },
+									ringSim.nodes.map((nd) => {
+										const [en, zh] = SKILL_SHORT[nd.skill] || [nd.skill, ""];
+										const cls = nd.isSimPick ? "is-pick" : nd.simStr > 0 ? "is-adj" : "";
+										const hasDelta = Math.abs(nd.xpDeltaPct) >= 0.05;
+										return h(
+											"button",
+											{
+												key: nd.skill,
+												className: `ring-chip ${cls}`,
+												onClick: () => toggleSimRingPick(nd.skill),
+												title: `${SKILL_LABELS[nd.skill] || nd.skill} · 环序 #${nd.idx + 1} · 当前 ×${nd.curStr.toFixed(1)} → 模拟 ×${nd.simStr.toFixed(1)} · XP倍率 ×${nd.curXpMult.toFixed(2)} → ×${nd.simXpMult.toFixed(2)}`,
+											},
+											h(
+												"div",
+												{ className: "ring-chip-top" },
+												h("span", null, `${nd.idx + 1}. ${en}`),
+												h(
+													"span",
+													{ style: { fontSize: "10px", color: nd.isSimPick ? "#ff8ab7" : nd.simStr > 0 ? "var(--mint)" : "var(--fg-3)" } },
+													nd.simStr > 0 ? `×${nd.simStr.toFixed(1)}` : "×0",
+												),
+											),
+											h(
+												"div",
+												{ className: "ring-chip-sub" },
+												h("span", null, `${zh}${nd.isCurPick ? " · 实" : ""}`),
+												hasDelta
+													? h("span", { className: nd.xpDeltaPct > 0 ? "ring-delta-up" : "ring-delta-dn" }, `${nd.xpDeltaPct > 0 ? "+" : ""}${nd.xpDeltaPct.toFixed(1)}% XP`)
+													: h("span", null, `×${nd.simXpMult.toFixed(2)}`),
+											),
+										);
+									}),
+								),
+								h(
+									"div",
+									{ className: "ring-sim-summary" },
+									ringSim.sameAsLive
+										? h("span", { style: { color: "var(--fg-3)" } }, "点击任意技能芯片即可对比切树后的全局 XP 倍率、Overdrive 增益、Stamina 热身曲线与 Climaxx 基因性价比变化。")
+										: h(
+												React.Fragment,
+												null,
+												h("strong", { style: { color: "var(--fg-1)" } }, "切树影响预演："),
+												ringSim.changedNodes.slice(0, 6).map((nd) =>
+													h(
+														"span",
+														{
+															key: nd.skill,
+															className: `pill ${nd.xpDeltaPct > 0 ? "pill-pass" : nd.xpDeltaPct < 0 ? "pill-fail" : ""}`,
+															title: `环强度 ×${nd.curStr.toFixed(1)} → ×${nd.simStr.toFixed(1)}${Math.abs(nd.ovdDeltaPct) >= 0.5 ? ` · Overdrive ${nd.ovdDeltaPct > 0 ? "+" : ""}${nd.ovdDeltaPct.toFixed(0)}%` : ""}`,
+														},
+														`${SKILL_SHORT[nd.skill]?.[0] || nd.skill} ${nd.xpDeltaPct >= 0 ? "+" : ""}${nd.xpDeltaPct.toFixed(1)}%${Math.abs(nd.ovdDeltaPct) >= 0.5 ? ` (σ${nd.ovdDeltaPct > 0 ? "+" : ""}${nd.ovdDeltaPct.toFixed(0)}%)` : ""}`,
+													),
+												),
+												ringSim.warmImpact.changed &&
+													h(
+														"span",
+														{
+															className: `pill ${ringSim.warmImpact.peakSpanDeltaMin >= 0 ? "pill-pass" : "pill-risk"}`,
+															title: `Stamina 热身基因联动：Peak 有效宽度 ${Math.round(ringSim.warmImpact.curPeakSpan)}m → ${Math.round(ringSim.warmImpact.simPeakSpan)}m · 升温耗时 ${Math.round(ringSim.warmImpact.curWarmMin)}m → ${Math.round(ringSim.warmImpact.simWarmMin)}m`,
+														},
+														`Peak 宽度 ${Math.round(ringSim.warmImpact.curPeakSpan)}m→${Math.round(ringSim.warmImpact.simPeakSpan)}m (${ringSim.warmImpact.peakSpanDeltaMin >= 0 ? "+" : ""}${Math.round(ringSim.warmImpact.peakSpanDeltaMin)}m)`,
+													),
+												ringSim.topSimGene &&
+													h(
+														"span",
+														{ className: "pill pill-xp" },
+														`切后最优可购：${ringSim.topSimGene.gene.name || ringSim.topSimGene.gene.id} (+${ringSim.topSimGene.gain.xpPct.toFixed(2)}% / ${ringSim.topSimGene.gene.price}λ)`,
+													),
+											),
+								),
+							),
+						),
+						h(
+							"div",
+							{ className: "gene-card" },
+							h(
+								"div",
+								{ className: "gene-card-head" },
 								h("span", { className: "gene-card-title" }, "技能树 Climaxx (λ) 攒点与 Overdrive (σ) 转化参考"),
 								h("span", { className: "gene-card-sub" }, "转化公式 floor(100 × σ^0.3) · 免费档里程碑 Lv.0/10/25/50/75/90/100"),
 							),
@@ -8472,10 +10693,1532 @@ function SkillsGenesTab({ data, host, onFocusSkillPlanner, onProfileSynced }) {
 	);
 }
 
-function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersion, chartStats, offlineHistory, initialTab, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onNotifyAction, onOpenGuide, onClose }) {
+// ─── Read-Only Live Canvas Judgement Reader & Floating HUD Engine ───────────
+let liveScoreTrack = null; // { canvas, ref, lookedAt }
+
+function spScoreObjIn(game) {
+	const s = game?.score;
+	return s && typeof s === "object" && typeof s.counts?.MARVELOUS === "number" ? s : null;
+}
+
+function spFindPlayScoreRef(canvas) {
+	try {
+		const fk = Object.keys(canvas).find((k) => k.startsWith("__reactFiber$"));
+		let fiber = fk ? canvas[fk] : null;
+		for (let up = 0; fiber && up < 25; up++, fiber = fiber.return) {
+			let hook = fiber.memoizedState;
+			for (let n = 0; hook && typeof hook === "object" && n < 80; n++, hook = hook.next) {
+				const ref = hook.memoizedState;
+				if (ref && typeof ref === "object" && "current" in ref && spScoreObjIn(ref.current)) return ref;
+			}
+		}
+	} catch {
+		// ignore read-only probe error
+	}
+	return null;
+}
+
+function readLiveCanvasScore() {
+	try {
+		const canvas = document.querySelector(".play__canvas");
+		if (!canvas) {
+			liveScoreTrack = null;
+			return null;
+		}
+		if (!liveScoreTrack || liveScoreTrack.canvas !== canvas) {
+			liveScoreTrack = { canvas, ref: null, lookedAt: 0 };
+		}
+		let score = spScoreObjIn(liveScoreTrack.ref?.current);
+		if (!score && Date.now() - liveScoreTrack.lookedAt >= 1000) {
+			liveScoreTrack.lookedAt = Date.now();
+			liveScoreTrack.ref = spFindPlayScoreRef(canvas);
+			score = spScoreObjIn(liveScoreTrack.ref?.current);
+		}
+		if (!score) return null;
+		const counts = {};
+		let judged = 0;
+		for (const name of HUD_JUDGEMENTS) {
+			const v = Number(score.counts?.[name]);
+			counts[name] = Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+			judged += counts[name];
+		}
+		let accPct = null;
+		try {
+			const a = Number(score.accuracy);
+			if (Number.isFinite(a) && judged > 0) accPct = a > 1.01 ? a : a * 100;
+		} catch {
+			// getter before first note
+		}
+		if (accPct == null && judged > 0) {
+			const earned = 320 * (counts.DIVINE + counts.MARVELOUS) + 300 * counts.PERFECT + 200 * counts.GREAT + 100 * counts.GOOD + 50 * counts.BAD;
+			accPct = (earned / (320 * judged)) * 100;
+		}
+		const maxCombo = Number.isFinite(Number(score.maxCombo)) ? Math.round(Number(score.maxCombo)) : 0;
+		const combo = Number.isFinite(Number(score.combo)) ? Math.round(Number(score.combo)) : 0;
+		const maxObjects = Number.isFinite(Number(score.maxObjects)) ? Math.round(Number(score.maxObjects)) : 0;
+		return { live: true, counts, judged, accuracy: accPct, combo, maxCombo, maxObjects };
+	} catch {
+		return null;
+	}
+}
+
+const hudBeatmapMetaPending = new Map(); // bid -> { sr, loved, objects, title } | Promise
+
+function calcLiveManiaPp(effStars, counts, objects, modsStr = "") {
+	if (!(Number(effStars) > 0) || !counts || typeof counts !== "object") return null;
+	let total = 0;
+	for (const name of HUD_JUDGEMENTS) total += Math.max(0, Number(counts[name] || 0));
+	if (total <= 0) return null;
+	const earned = 320 * ((counts.DIVINE || 0) + (counts.MARVELOUS || 0))
+		+ 300 * (counts.PERFECT || 0)
+		+ 200 * (counts.GREAT || 0)
+		+ 100 * (counts.GOOD || 0)
+		+ 50 * (counts.BAD || 0);
+	const acc01 = earned / (320 * total);
+	const cleanMods = normalizeMods(modsStr || "", false);
+	const mul = 8 * (cleanMods.includes("NF") ? 0.75 : 1) * (cleanMods.includes("EZ") ? 0.5 : 1);
+	const notes = Math.max(total, Number(objects || 0));
+	const val = mul * Math.pow(Math.max(Number(effStars) - 0.15, 0.05), 2.2) * Math.max(0, 5 * acc01 - 4) * (1 + 0.1 * Math.min(1, notes / 1500));
+	return Number.isFinite(val) ? val : null;
+}
+
+let onHudMetaResolved = null;
+
+function resolveHudBeatmapInfo(host, bid) {
+	const id = Number(bid || 0);
+	if (!(id > 0)) return null;
+	const cached = metaCache.get(id);
+	const extra = hudBeatmapMetaPending.get(id);
+	if (extra && !(extra instanceof Promise)) {
+		return {
+			sr: Number(extra.sr || cached?.sr || 0),
+			loved: Boolean(extra.loved),
+			objects: Number(extra.objects || cached?.objects || 0),
+			title: cached?.title || extra.title || "",
+		};
+	}
+	if (cached?.sr > 0) {
+		return { sr: Number(cached.sr), loved: false, objects: Number(cached.objects || 0), title: cached.title || "" };
+	}
+	if (!extra && host?.api) {
+		const getFn = host.api.getBeatmap || host.api.beatmap;
+		if (typeof getFn === "function") {
+			const p = Promise.resolve(getFn.call(host.api, id))
+				.then((bm) => {
+					const sr = Number(bm?.difficulty_rating ?? bm?.star_rating ?? bm?.sr ?? 0);
+					const loved = (bm?.status ?? bm?.beatmapset?.status) === "loved";
+					const objects = Number(bm?.count_circles || 0) + Number(bm?.count_sliders || 0) + Number(bm?.count_spinners || 0);
+					const title = bm?.beatmapset?.title || bm?.title || "";
+					hudBeatmapMetaPending.set(id, { sr: Number.isFinite(sr) ? sr : 0, loved, objects, title });
+					if (typeof onHudMetaResolved === "function") onHudMetaResolved(id);
+				})
+				.catch(() => {
+					hudBeatmapMetaPending.set(id, { sr: 0, loved: false, objects: 0, title: "" });
+				});
+			hudBeatmapMetaPending.set(id, p);
+		}
+	}
+	return cached ? { sr: Number(cached.sr || 0), loved: false, objects: Number(cached.objects || 0), title: cached.title || "" } : null;
+}
+
+function computeHudNextLevels({ data, host, liveWarmup, mode = "next", count = 3 }) {
+	if (!data) return { items: [], sourceNote: "正在同步战绩数据..." };
+	const ruleset = "mania7k";
+	const skills = SKILLS_7K;
+	const mergedSkills = {};
+	for (const sk of skills) {
+		const a = data.skillDetails?.[sk] || {};
+		const b = data.liveProfile?.skills?.[sk] || {};
+		mergedSkills[sk] = {
+			level: typeof b.level === "number" && (b.level > 0 || b.prestige > 0 || !a.level) ? b.level : Number(a.level || 0),
+			xp: typeof b.xp === "number" && (b.xp > 0 || b.level > 0) ? b.xp : Number(a.xp || 0),
+			prestige: Number(b.prestige ?? a.prestige ?? 0),
+			upgrades: Number(b.upgrades ?? a.upgrades ?? 0),
+		};
+	}
+
+	const liveState = (() => { try { return host?.state?.current?.() || null; } catch { return null; } })();
+	const liveQueue = readLiveQueueReadOnly(ruleset);
+	const activePl = data.nativePlaylists?.find((p) => p.id === data.activePlaylistId) || data.nativePlaylists?.[0] || null;
+	const warmShape = data.warmProfile?.shape || spWarmShape(Number(mergedSkills?.stamina?.upgrades || 0), data.warmProfile?.warmGenes || {});
+	const warmGenes = data.warmProfile?.warmGenes || {};
+	const curBar = clamp((liveWarmup?.bar ?? data.warmup?.bar) ?? 0.5, 0, 1);
+	const startMin = (liveWarmup?.minutes > 0 ? liveWarmup.minutes : data.warmup?.minutes > 0 ? data.warmup.minutes : warmShape.minutesAtBar(curBar));
+
+	let walkEntries = null;
+	let delaySec = 3;
+	let loopOnce = false;
+	let sourceNote = "按当前 1h 实测均速估算";
+	if (liveQueue?.entries?.length) {
+		walkEntries = liveQueue.entries;
+		delaySec = liveQueue.delaySec ?? 3;
+		loopOnce = Boolean(liveQueue.once);
+		sourceNote = "按当前播放队列热身稳态推算";
+	} else if (activePl?.entries?.length) {
+		walkEntries = activePl.entries.map((e) => {
+			const m = metaCache.get(e.bid);
+			const orig = Math.max(20, normalizeDurSec(m?.dur || 0) || Number(estDurCache.get(e.bid) || 150));
+			return {
+				bid: e.bid,
+				title: m?.title || `Beatmap #${e.bid}`,
+				rate: e.rate || 1,
+				mods: e.mods || "",
+				repeat: Math.max(1, Number(e.repeat || 1)),
+				left: Math.max(1, Number(e.repeat || 1)),
+				effSec: Math.max(15, orig / (e.rate || 1)),
+			};
+		});
+		sourceNote = `按歌单「${activePl.name.slice(0, 16)}」稳态推算`;
+	}
+
+	const rows = [];
+	for (const sk of skills) {
+		const s = mergedSkills[sk];
+		const reqPrestLv = spPrestigeReqLevel(s.prestige);
+		const goalLv = mode === "prestige" ? reqPrestLv : (s.level + 1);
+		const curAbsXp = spXpBelow(s.level) + Math.max(0, s.xp);
+		const needXp = Math.max(0, spXpBelow(goalLv) - curAbsXp);
+		const shortName = SKILL_SHORT[sk]?.[0] || sk;
+
+		if (needXp <= 0) {
+			if (mode === "prestige") {
+				rows.push({ skill: sk, label: shortName, level: s.level, goalLv, ms: 0, text: "可转生", isThisMap: false, isReady: true });
+			}
+			continue;
+		}
+
+		let ms = Infinity;
+		let isThisMap = false;
+		if (walkEntries && data.xpPace) {
+			const sim = simulatePlaylistSequentialEta({
+				entries: walkEntries,
+				currentPlay: liveState?.play || null,
+				delaySec,
+				loopOnce,
+				skill: sk,
+				needXp,
+				xpPace: data.xpPace,
+				thermalCtx: { ruleset, startMin, shape: warmShape, warmGenes, playLevel: s.level || 100 },
+			});
+			if (sim.status === "ok" && Number.isFinite(sim.ms)) {
+				ms = sim.ms;
+				isThisMap = Boolean(sim.withCurrentMap);
+			}
+		} else if (data.xpPace?.h1?.perHour?.[sk] > 0) {
+			ms = (needXp / data.xpPace.h1.perHour[sk]) * 3600000;
+		}
+		if (!Number.isFinite(ms)) continue;
+
+		const mins = Math.max(1, Math.round(ms / 60000));
+		let text;
+		if (isThisMap) text = "this map";
+		else if (mins < 60) text = `${mins}m`;
+		else if (mins < 24 * 60) text = `${Math.floor(mins / 60)}h ${mins % 60}m`;
+		else text = `${Math.floor(mins / 1440)}d ${Math.floor((mins % 1440) / 60)}h`;
+
+		rows.push({ skill: sk, label: shortName, level: s.level, goalLv, ms, text, isThisMap, isReady: false });
+	}
+
+	rows.sort((a, b) => a.ms - b.ms);
+	return { items: rows.slice(0, clamp(Number(count || 3), 3, 5)), sourceNote };
+}
+
+function fmtClockFromNow(nowMs, offsetMs) {
+	const dNow = new Date(nowMs);
+	const dTgt = new Date(nowMs + Math.max(0, offsetMs));
+	const hh = String(dTgt.getHours()).padStart(2, "0");
+	const mm = String(dTgt.getMinutes()).padStart(2, "0");
+	const dayDiff = Math.floor((new Date(dTgt.getFullYear(), dTgt.getMonth(), dTgt.getDate()) - new Date(dNow.getFullYear(), dNow.getMonth(), dNow.getDate())) / DAY_MS);
+	if (dayDiff === 1) return `${hh}:${mm} tomorrow`;
+	if (dayDiff > 1) return `${hh}:${mm} +${dayDiff}d`;
+	return `${hh}:${mm}`;
+}
+
+function computeHudThermalPace({ data, host, liveWarmup, now = Date.now() }) {
+	const ruleset = "mania7k";
+	const stamUpg = Number(data?.liveProfile?.skills?.stamina?.upgrades ?? data?.skillDetails?.stamina?.upgrades ?? data?.warmProfile?.staminaUpgrades ?? 0);
+	const warmGenes = data?.warmProfile?.warmGenes || {};
+	const warmShape = data?.warmProfile?.shape || spWarmShape(stamUpg, warmGenes);
+	const hasLiveWu = Boolean(liveWarmup?.live || data?.warmup?.live);
+	const curBar = clamp((liveWarmup?.bar ?? data?.warmup?.bar) ?? 0.5, 0, 1);
+	const startMin = (liveWarmup?.minutes > 0 ? liveWarmup.minutes : data?.warmup?.minutes > 0 ? data.warmup.minutes : warmShape.minutesAtBar(curBar));
+	const curStage = warmupStageOf(curBar);
+	const curFatigue = curBar < 0.78 ? 0 : spFatigueOf(startMin);
+	const xpKeptPct = Math.round(spXpKept(curFatigue) * 100);
+
+	const liveState = (() => { try { return host?.state?.current?.() || null; } catch { return null; } })();
+	const liveQueue = readLiveQueueReadOnly(ruleset);
+	const activePl = data?.nativePlaylists?.find((p) => p.id === data.activePlaylistId) || data?.nativePlaylists?.[0] || null;
+
+	let walkEntries = null;
+	let delaySec = 3;
+	let loopOnce = false;
+	let sourceNote = "等待队列或歌单数据";
+	if (liveQueue?.entries?.length) {
+		walkEntries = liveQueue.entries;
+		delaySec = liveQueue.delaySec ?? 3;
+		loopOnce = Boolean(liveQueue.once);
+		sourceNote = "按当前播放队列推演";
+	} else if (activePl?.entries?.length) {
+		walkEntries = activePl.entries.map((e) => {
+			const m = metaCache.get(e.bid);
+			const orig = Math.max(20, normalizeDurSec(m?.dur || 0) || Number(estDurCache.get(e.bid) || 150));
+			return {
+				bid: e.bid,
+				title: m?.title || `Beatmap #${e.bid}`,
+				rate: e.rate || 1,
+				mods: e.mods || "",
+				repeat: Math.max(1, Number(e.repeat || 1)),
+				left: Math.max(1, Number(e.repeat || 1)),
+				effSec: Math.max(15, orig / (e.rate || 1)),
+			};
+		});
+		sourceNote = `按歌单「${activePl.name.slice(0, 14)}」推演`;
+	}
+
+	if (!walkEntries?.length) {
+		return {
+			hasLiveWu,
+			bar: curBar,
+			barPct: Math.round(curBar * 100),
+			stage: curStage,
+			xpKeptPct,
+			peakLabel: "Peak until",
+			peakValue: "-",
+			fatigueValue: "-",
+			sourceNote,
+		};
+	}
+
+	const thermalCtx = {
+		ruleset,
+		shape: warmShape,
+		warmGenes,
+		safeSr: data?.passStats?.safeSr || 0,
+		xpPace: data?.xpPace || null,
+	};
+	const gapMin = Math.max(0.05, (delaySec || 3) / 60);
+	const maxSimMs = DAY_MS; // 24h forward horizon
+	let simMin = startMin;
+	let elapsedMs = 0;
+
+	const startedInPeak = curBar >= 0.40 && curBar <= 0.62;
+	const startedBelowPeak = curBar < 0.40;
+	const startedFatigued = curBar >= 0.78 || startMin >= SP_FATIGUE_FROM;
+	let peakExitMs = null;
+	let peakEnterMs = null;
+	let fatigueAtMs = startedFatigued ? 0 : null;
+
+	const stepOne = (bid, rate, mods, effSec) => {
+		const durMin = Math.max(0.2, effSec / 60);
+		const { strainShare } = resolveEntryStrainForSim(bid, rate, mods, effSec, data?.xpPace, thermalCtx);
+		const prevMin = simMin;
+		const stp = stepWarmupMinutes(simMin, strainShare, durMin, gapMin, warmShape, warmGenes);
+		simMin = stp.nextMin;
+		const stepMs = (durMin + gapMin) * 60000;
+		const prevBar = warmShape.barAt(prevMin);
+		const nextBar = warmShape.barAt(simMin);
+		if (startedInPeak && peakExitMs == null && (nextBar < 0.39 || nextBar > 0.63)) {
+			peakExitMs = elapsedMs + stepMs * 0.5;
+		}
+		if (startedBelowPeak && peakEnterMs == null && nextBar >= 0.40) {
+			peakEnterMs = elapsedMs + stepMs * 0.5;
+		}
+		if (fatigueAtMs == null && (simMin >= SP_FATIGUE_FROM || nextBar >= 0.78)) {
+			const frac = prevMin < SP_FATIGUE_FROM && simMin > prevMin
+				? clamp((SP_FATIGUE_FROM - prevMin) / (simMin - prevMin), 0, 1)
+				: 0.5;
+			fatigueAtMs = elapsedMs + stepMs * frac;
+		}
+		elapsedMs += stepMs;
+	};
+
+	const curPlay = liveState?.play;
+	if (curPlay?.beatmapId && typeof curPlay.endsAt === "number" && curPlay.endsAt > now) {
+		const remSec = Math.max(5, (curPlay.endsAt - now) / 1000);
+		const mods = Array.isArray(curPlay.mods) ? curPlay.mods.join(",") : String(curPlay.mods || "");
+		stepOne(Number(curPlay.beatmapId), Number(curPlay.rate || 1), mods, remSec);
+	}
+
+	let loops = 0;
+	let steps = 0;
+	while (elapsedMs < maxSimMs && steps < 900) {
+		for (const e of walkEntries) {
+			const reps = loops === 0 ? Math.max(1, Number(e.left || e.repeat || 1)) : Math.max(1, Number(e.repeat || 1));
+			for (let r = 0; r < reps && elapsedMs < maxSimMs && steps < 900; r++) {
+				stepOne(e.bid, e.rate || 1, e.mods || "", e.effSec || 120);
+				steps++;
+			}
+			if (elapsedMs >= maxSimMs || steps >= 900) break;
+		}
+		loops++;
+		if (loopOnce) break;
+	}
+
+	let peakLabel = "Peak until";
+	let peakValue;
+	if (startedInPeak) {
+		peakValue = peakExitMs != null ? fmtClockFromNow(now, peakExitMs) : (loopOnce ? "队列结束前稳态" : "24h+ 稳定保持");
+	} else if (startedBelowPeak) {
+		peakLabel = "Enter Peak";
+		peakValue = peakEnterMs != null ? `${fmtClockFromNow(now, peakEnterMs)} (${Math.max(1, Math.round(peakEnterMs / 60000))}m)` : "当前节奏难升温";
+	} else {
+		peakValue = "已在 Peak 上方";
+	}
+
+	const fatigueValue = startedFatigued
+		? "已进入疲劳"
+		: fatigueAtMs != null
+			? fmtClockFromNow(now, fatigueAtMs)
+			: "Not at this pace";
+
+	return {
+		hasLiveWu,
+		bar: curBar,
+		barPct: Math.round(curBar * 100),
+		stage: curStage,
+		xpKeptPct,
+		peakLabel,
+		peakValue,
+		fatigueValue,
+		sourceNote,
+	};
+}
+
+function fmtCompactInt(n) {
+	const v = Math.round(Number(n) || 0);
+	return v.toLocaleString("en-US");
+}
+
+function HudCard({ id, title, liveDot, pos, vpSize, locked, opacity, scale, collapsed, miniSummary, snapEnabled, allPositions, getCardMetrics, cardRef, onToggleCollapse, onMoveEnd, onClose, children }) {
+	const [dragging, setDragging] = React.useState(false);
+	const [dragPos, setDragPos] = React.useState(null);
+	const dragRef = React.useRef(null);
+	const sc = clamp(Number(scale || 100), 80, 120) / 100;
+	const op = clamp(Number(opacity ?? 92), 50, 100) / 100;
+	const cardW = Math.round(236 * sc);
+	const winW = vpSize?.w || (typeof window !== "undefined" ? window.innerWidth : 1280) || 1280;
+	const winH = vpSize?.h || (typeof window !== "undefined" ? window.innerHeight : 720) || 720;
+
+	const resolveSnapped = (rawX, rawY) => {
+		if (!snapEnabled) {
+			return {
+				x: clamp(Math.round(rawX), 6, Math.max(6, winW - cardW - 6)),
+				y: clamp(Math.round(rawY), 6, Math.max(6, winH - 56)),
+				snappedX: false,
+				snappedY: false,
+			};
+		}
+		const metrics = getCardMetrics ? getCardMetrics() : {};
+		return snapHudPosition(id, rawX, rawY, allPositions, metrics, winW, winH, sc, 10);
+	};
+
+	const onPointerDown = (e) => {
+		if (locked || e.button !== 0) return;
+		if (e.target && e.target.closest && e.target.closest("button")) return;
+		e.stopPropagation();
+		const curX = clamp(Math.round(pos?.x ?? (winW - cardW - 16)), 6, Math.max(6, winW - cardW - 6));
+		const curY = clamp(Math.round(pos?.y ?? 54), 6, Math.max(6, winH - 56));
+		dragRef.current = { id: e.pointerId, sx: e.clientX, sy: e.clientY, bx: curX, by: curY, moved: false };
+		try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+	};
+	const onPointerMove = (e) => {
+		const d = dragRef.current;
+		if (!d || d.id !== e.pointerId) return;
+		const dx = e.clientX - d.sx;
+		const dy = e.clientY - d.sy;
+		if (!d.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
+		d.moved = true;
+		setDragging(true);
+		const res = resolveSnapped(d.bx + dx, d.by + dy);
+		setDragPos(res);
+	};
+	const finish = (e) => {
+		const d = dragRef.current;
+		if (!d || d.id !== e.pointerId) return;
+		dragRef.current = null;
+		setDragging(false);
+		setDragPos(null);
+		if (!d.moved) return;
+		const res = resolveSnapped(d.bx + (e.clientX - d.sx), d.by + (e.clientY - d.sy));
+		onMoveEnd?.(id, { x: res.x, y: res.y });
+	};
+	const onDoubleClick = (e) => {
+		if (e.target && e.target.closest && e.target.closest("button")) return;
+		e.stopPropagation();
+		onToggleCollapse?.(id);
+	};
+
+	const safeX = dragPos ? dragPos.x : clamp(Math.round(pos?.x ?? (winW - cardW - 16)), 6, Math.max(6, winW - cardW - 6));
+	const safeY = dragPos ? dragPos.y : clamp(Math.round(pos?.y ?? 54), 6, Math.max(6, winH - 56));
+	const isSnapped = Boolean(dragging && dragPos && (dragPos.snappedX || dragPos.snappedY));
+
+	return h(
+		"div",
+		{
+			ref: cardRef,
+			className: `hud-card${dragging ? " dragging" : ""}${isSnapped ? " snapped" : ""}${collapsed ? " is-collapsed" : ""}`,
+			style: {
+				left: `${safeX}px`,
+				top: `${safeY}px`,
+				opacity: op,
+				transform: sc !== 1 ? `scale(${sc})` : undefined,
+			},
+		},
+		h(
+			"div",
+			{
+				className: `hud-head${locked ? " locked" : ""}`,
+				onPointerDown,
+				onPointerMove,
+				onPointerUp: finish,
+				onPointerCancel: finish,
+				onDoubleClick,
+				title: locked
+					? "已锁定拖拽 · 双击标题栏可折叠/展开迷你态"
+					: "按住拖动（支持边缘与卡片磁性吸附）· 双击标题栏折叠/展开迷你态",
+			},
+			h(
+				"span",
+				{ className: "hud-title-wrap" },
+				liveDot ? h("span", { className: "hud-live-dot" }) : h("span", { className: "hud-pip" }),
+				h("span", { className: "hud-title" }, title),
+			),
+			h(
+				"button",
+				{
+					className: "hud-close",
+					onClick: (e) => { e.stopPropagation(); onClose?.(); },
+					title: "关闭此悬浮窗（可在「设置与悬浮窗」随时重新开启）",
+				},
+				h(Icon, { name: "close", size: 11 }),
+			),
+		),
+		collapsed
+			? h("div", { className: "hud-mini-line", title: miniSummary }, miniSummary || "等待数据...")
+			: h("div", { className: "hud-body" }, children),
+	);
+}
+
+function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpdateRefreshCfg }) {
+	const masterHidden = Boolean(refreshCfg?.hudMasterHide);
+	const showJ = !masterHidden && Boolean(refreshCfg?.hudJudgements);
+	const showNP = !masterHidden && Boolean(refreshCfg?.hudNowPlaying);
+	const showNL = !masterHidden && Boolean(refreshCfg?.hudNextLevel);
+	const showTP = !masterHidden && Boolean(refreshCfg?.hudThermalPace);
+	const anyVisible = showJ || showNP || showNL || showTP;
+
+	const [positions, setPositions] = React.useState(() => loadHudPositions());
+	const [collapsedMap, setCollapsedMap] = React.useState(() => loadHudCollapsed());
+	const cardRefs = React.useRef({});
+	const [vpSize, setVpSize] = React.useState(() => ({
+		w: typeof window !== "undefined" ? (window.innerWidth || 1280) : 1280,
+		h: typeof window !== "undefined" ? (window.innerHeight || 720) : 720,
+	}));
+	const [liveJudge, setLiveJudge] = React.useState(null);
+	const [apiLastJudge, setApiLastJudge] = React.useState(null);
+	const [nowPlaySnap, setNowPlaySnap] = React.useState(null);
+	const lastPlayBidRef = React.useRef(0);
+	const lastSnapLiveRef = React.useRef(null);
+
+	React.useEffect(() => {
+		setPositions(loadHudPositions());
+		setCollapsedMap(loadHudCollapsed());
+	}, [hudPosVer]);
+
+	// Keep HUD widgets clamped inside viewport on window resize
+	React.useEffect(() => {
+		if (!anyVisible || typeof window === "undefined") return undefined;
+		const onResize = () => setVpSize({ w: window.innerWidth || 1280, h: window.innerHeight || 720 });
+		window.addEventListener("resize", onResize);
+		return () => window.removeEventListener("resize", onResize);
+	}, [anyVisible]);
+
+	// Clear cached judgements on character or ruleset switch to prevent 4K/7K cross-mode stale display
+	React.useEffect(() => {
+		setApiLastJudge(null);
+		lastSnapLiveRef.current = null;
+	}, [data?.characterId, data?.ruleset]);
+
+	// Poll live judgements (4Hz on play screen, 1Hz idle) + Now Playing progress bar (2Hz)
+	React.useEffect(() => {
+		if (!anyVisible) return undefined;
+		let alive = true;
+		let timer = null;
+
+		const tick = () => {
+			if (!alive) return;
+			if (!document.hidden) {
+				let onPlayScreen = false;
+				if (showJ) {
+					const lv = readLiveCanvasScore();
+					if (lv) {
+						onPlayScreen = true;
+						const stCur = (() => { try { return host?.state?.current?.() || null; } catch { return null; } })();
+						const stPlay = stCur?.play || null;
+						const bid = Number(stPlay?.beatmapId || 0);
+						const bmInfo = resolveHudBeatmapInfo(host, bid);
+						const meta = bid ? metaCache.get(bid) : null;
+						const rate = Number(stPlay?.rate || 1);
+						const mods = Array.isArray(stPlay?.mods) ? stPlay.mods.join(",") : String(stPlay?.mods || "");
+						const baseSr = Number(bmInfo?.sr || meta?.sr || stPlay?.starRating || stPlay?.sr || 0);
+						let estPp = null;
+						let fcPp = null;
+						if (lv.judged > 0) {
+							if (bmInfo?.loved) {
+								estPp = 0;
+								fcPp = 0;
+							} else if (baseSr > 0) {
+								const effSr = Math.abs(rate - 1) < 0.001 && !normalizeMods(mods, false).includes("HR") && !normalizeMods(mods, false).includes("EZ")
+									? baseSr
+									: calcEffSr(baseSr, rate, mods);
+								const notes = Math.max(lv.maxObjects || 0, lv.judged, bmInfo?.objects || meta?.objects || 0);
+								estPp = calcLiveManiaPp(effSr, lv.counts, notes, mods);
+								if ((lv.counts?.MISS || 0) > 0) {
+									fcPp = calcLiveManiaPp(effSr, { ...lv.counts, MISS: 0 }, notes, mods);
+								}
+							}
+						}
+						const snap = {
+							...lv,
+							bid,
+							title: meta?.title || bmInfo?.title || stPlay?.title || (bid ? `Beatmap #${bid}` : "Playing"),
+							rate,
+							mods: normalizeMods(mods, false),
+							pp: estPp,
+							fcPp,
+						};
+						lastSnapLiveRef.current = snap;
+						setLiveJudge(snap);
+					} else {
+						setLiveJudge(null);
+					}
+				}
+				if (showNP) {
+					try {
+						const play = host?.state?.current?.()?.play;
+						const now = Date.now();
+						if (play && play.beatmapId && typeof play.startedAt === "number" && typeof play.endsAt === "number" && play.endsAt > now - 1500) {
+							const bid = Number(play.beatmapId);
+							lastPlayBidRef.current = bid;
+							const meta = metaCache.get(bid);
+							const rate = Number(play.rate || 1);
+							const mods = normalizeMods(Array.isArray(play.mods) ? play.mods.join(",") : String(play.mods || ""), false);
+							const totalMs = Math.max(1000, play.endsAt - play.startedAt);
+							const leftMs = Math.max(0, play.endsAt - now);
+							const pct = clamp(((totalMs - leftMs) / totalMs) * 100, 0, 100);
+							const pred = refreshCfg?.hudShowPassBadge ? predictLivePlay(host) : null;
+							setNowPlaySnap({
+								active: true,
+								bid,
+								title: meta?.title || play.title || `Beatmap #${bid}`,
+								version: meta?.version || "",
+								sr: meta?.sr ? calcEffSr(meta.sr, rate, mods) : 0,
+								rate,
+								mods,
+								leftSec: Math.ceil(leftMs / 1000),
+								pct,
+								pred,
+							});
+						} else {
+							setNowPlaySnap({ active: false });
+						}
+					} catch {
+						setNowPlaySnap({ active: false });
+					}
+				}
+				timer = setTimeout(tick, onPlayScreen ? 250 : 600);
+			} else {
+				timer = setTimeout(tick, 1200);
+			}
+		};
+
+		tick();
+		return () => {
+			alive = false;
+			if (timer) clearTimeout(timer);
+		};
+	}, [anyVisible, showJ, showNP, host, data?.ppData, refreshCfg?.hudShowPassBadge]);
+
+	// Fallback: fetch recent score statistics via host.api.characterScores (immediate + 6.5s post-play retry after score upload)
+	React.useEffect(() => {
+		if (!showJ || !data?.characterId) return undefined;
+		if (data?.latestScoreDetail?.hasCounts) return undefined;
+		if (typeof host?.api?.characterScores !== "function") return undefined;
+		let cancelled = false;
+		const pull = () => {
+			host.api.characterScores(data.characterId, "recent", { ruleset: data.ruleset || "mania7k", limit: 1 })
+				.then((list) => {
+					if (cancelled || !Array.isArray(list) || !list[0]?.statistics) return;
+					const sc = list[0];
+					const counts = {};
+					let nonMiss = 0;
+					for (const name of HUD_JUDGEMENTS) {
+						const v = Number(sc.statistics[name.toLowerCase()]);
+						counts[name] = Number.isFinite(v) && v >= 0 ? Math.round(v) : 0;
+						if (name !== "MISS") nonMiss += counts[name];
+					}
+					if (nonMiss <= 0 && (counts.MISS || 0) <= 0) return;
+					const bid = Number(sc.beatmap_id || 0);
+					const meta = metaCache.get(bid);
+					const rawAcc = Number(sc.accuracy || 0);
+					setApiLastJudge({
+						live: false,
+						bid,
+						title: meta?.title || sc.beatmap?.title || `Beatmap #${bid}`,
+						rate: Number(sc.rate || 1),
+						mods: normalizeMods(Array.isArray(sc.mods) ? sc.mods.join(",") : String(sc.mods || ""), false),
+						accuracy: rawAcc > 1.01 ? rawAcc : rawAcc * 100,
+						maxCombo: Number(sc.max_combo || 0),
+						pp: Number(sc.pp || 0),
+						counts,
+						hasCounts: true,
+					});
+				})
+				.catch(() => {});
+		};
+		pull();
+		const retryTimer = setTimeout(pull, 6500);
+		return () => {
+			cancelled = true;
+			clearTimeout(retryTimer);
+		};
+	}, [showJ, data?.characterId, data?.ruleset, data?.latestPlay?.playedAt, data?.latestScoreDetail?.hasCounts, host]);
+
+	// Compute Next Level / Prestige list (memoized — zero re-compute on 250ms tick!)
+	const nextLevelData = React.useMemo(() => {
+		if (!showNL) return { items: [], sourceNote: "" };
+		return computeHudNextLevels({
+			data,
+			host,
+			liveWarmup,
+			mode: refreshCfg?.hudNextMode || "next",
+			count: refreshCfg?.hudNextCount || 3,
+		});
+	}, [showNL, data, host, liveWarmup?.bar, refreshCfg?.hudNextMode, refreshCfg?.hudNextCount, nowPlaySnap?.bid]);
+
+	// Compute optional 4th Thermal Pace card (memoized)
+	const thermalPaceData = React.useMemo(() => {
+		if (!showTP) return null;
+		return computeHudThermalPace({ data, host, liveWarmup });
+	}, [showTP, data, host, liveWarmup?.bar, liveWarmup?.minutes, nowPlaySnap?.bid]);
+
+	if (!anyVisible) return null;
+
+	const snapEnabled = refreshCfg?.hudSnap !== false;
+	const sc = clamp(Number(refreshCfg?.hudScale || 100), 80, 120) / 100;
+	const visMap = { judgements: showJ, nowPlaying: showNP, nextLevel: showNL, thermalPace: showTP };
+	const getCardMetrics = () => {
+		const out = {};
+		for (const cid of HUD_CARD_IDS) {
+			const el = cardRefs.current[cid];
+			const rect = el && typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+			out[cid] = {
+				visible: Boolean(visMap[cid]),
+				w: rect && rect.width > 40 ? rect.width : Math.round(236 * sc),
+				h: rect && rect.height > 20 ? rect.height : Math.round((collapsedMap[cid] ? 54 : 112) * sc),
+			};
+		}
+		return out;
+	};
+	const bindCardRef = (cid) => (el) => {
+		if (el) cardRefs.current[cid] = el;
+		else delete cardRefs.current[cid];
+	};
+	const handleToggleCollapse = (cid) => {
+		setCollapsedMap((prev) => {
+			const next = { ...prev, [cid]: !prev[cid] };
+			saveHudCollapsed(next);
+			return next;
+		});
+	};
+	const handleMoveEnd = (id, xy) => {
+		setPositions((prev) => {
+			const next = { ...prev, [id]: xy };
+			saveHudPositions(next);
+			return next;
+		});
+	};
+
+	// Resolve active Judgements data source: Live canvas > fresh live-end snapshot > SQLite detail > API recent
+	const freshLiveSnap = lastSnapLiveRef.current && (!data?.latestPlay?.bid || lastSnapLiveRef.current.bid === data.latestPlay.bid)
+		? { ...lastSnapLiveRef.current, live: false }
+		: null;
+	const judgeData = liveJudge
+		|| (data?.latestScoreDetail?.hasCounts ? { live: false, ...data.latestScoreDetail } : null)
+		|| freshLiveSnap
+		|| apiLastJudge
+		|| (lastSnapLiveRef.current ? { ...lastSnapLiveRef.current, live: false } : null)
+		|| (data?.latestScoreDetail ? { live: false, ...data.latestScoreDetail } : null);
+
+	// Resolve reliable PP for both Live & Last-Map HUD footer (never stuck at "--pp" when score/result/formula has PP)
+	const resolvedJudgePp = (() => {
+		if (!judgeData) return null;
+		if (judgeData.live) return Number.isFinite(judgeData.pp) ? judgeData.pp : null;
+		if (Number.isFinite(judgeData.pp) && judgeData.pp > 0) return judgeData.pp;
+		const stRes = (() => { try { return host?.state?.current?.()?.result || null; } catch { return null; } })();
+		if (stRes && Number(stRes.beatmapId) === Number(judgeData.bid) && Number.isFinite(Number(stRes.pp))) {
+			return Number(stRes.pp);
+		}
+		if (data?.latestPlay && Number(data.latestPlay.bid) === Number(judgeData.bid) && Number.isFinite(Number(data.latestPlay.pp))) {
+			return Number(data.latestPlay.pp);
+		}
+		if (data?.latestScoreDetail && Number(data.latestScoreDetail.bid) === Number(judgeData.bid) && Number.isFinite(Number(data.latestScoreDetail.pp))) {
+			return Number(data.latestScoreDetail.pp);
+		}
+		if (judgeData.counts && judgeData.bid) {
+			const bmInfo = resolveHudBeatmapInfo(host, judgeData.bid);
+			if (bmInfo?.loved) return 0;
+			if (bmInfo?.sr > 0) {
+				const effSr = calcEffSr(bmInfo.sr, judgeData.rate || 1, judgeData.mods || "");
+				const p = calcLiveManiaPp(effSr, judgeData.counts, bmInfo.objects || 0, judgeData.mods || "");
+				if (Number.isFinite(p)) return p;
+			}
+		}
+		return Number.isFinite(judgeData.pp) ? judgeData.pp : null;
+	})();
+
+	const hasFullJudgeCounts = Boolean(judgeData && (judgeData.live || judgeData.hasCounts));
+	const judgeRows = hasFullJudgeCounts && judgeData?.counts
+		? HUD_JUDGEMENTS.filter((k) => k !== "DIVINE" || (judgeData.counts.DIVINE || 0) > 0)
+		: [];
+	const totalJudgeNotes = judgeRows.reduce((s, k) => s + (judgeData?.counts?.[k] || 0), 0);
+	const maCnt = (judgeData?.counts?.DIVINE || 0) + (judgeData?.counts?.MARVELOUS || 0);
+	const paCnt = judgeData?.counts?.PERFECT || 0;
+	const mapaText = hasFullJudgeCounts && maCnt > 0 ? (paCnt > 0 ? `${(maCnt / paCnt).toFixed(1)}:1` : `${maCnt}:0`) : "";
+
+	const miniJudge = judgeData
+		? `${judgeData.accuracy != null ? `${judgeData.accuracy.toFixed(2)}%` : "--%"}${refreshCfg?.hudShowMapa && mapaText ? ` · MA ${mapaText}` : ""}${resolvedJudgePp != null ? ` · ${Math.round(resolvedJudgePp)}pp` : ""}`
+		: "等待战绩同步...";
+	const miniNowPlay = nowPlaySnap?.active
+		? `${nowPlaySnap.title} · ${fmtTime(nowPlaySnap.leftSec)} left`
+		: (data?.latestPlay ? `Idle · 上局 ${data.latestPlay.title}` : "Idle · 等待排程");
+	const firstNl = nextLevelData.items[0];
+	const miniNextLv = firstNl
+		? `${firstNl.label} Lv${firstNl.level} · ${firstNl.text}`
+		: "队列暂无产出";
+	const miniThermal = thermalPaceData
+		? `${thermalPaceData.stage.label.split(" ")[0]} ${thermalPaceData.barPct}% · XP ${thermalPaceData.xpKeptPct}%`
+		: "待同步热身...";
+
+	const sharedCardProps = {
+		vpSize,
+		locked: Boolean(refreshCfg?.hudLocked),
+		opacity: refreshCfg?.hudOpacity,
+		scale: refreshCfg?.hudScale,
+		snapEnabled,
+		allPositions: positions,
+		getCardMetrics,
+		onToggleCollapse: handleToggleCollapse,
+		onMoveEnd: handleMoveEnd,
+	};
+
+	const tpStage = thermalPaceData?.stage;
+	const tpSegActiveCls = tpStage?.id === "cold" ? "active-cold" : tpStage?.id === "warming" ? "active-warm" : tpStage?.id === "peak" ? "active-peak" : tpStage?.id === "pushing" ? "active-push" : "active-fat";
+	const tpSegIdx = tpStage?.id === "cold" ? 0 : tpStage?.id === "warming" ? 1 : tpStage?.id === "peak" ? 2 : 3;
+
+	return h(
+		React.Fragment,
+		null,
+		showJ &&
+			h(
+				HudCard,
+				{
+					...sharedCardProps,
+					id: "judgements",
+					cardRef: bindCardRef("judgements"),
+					title: judgeData?.live ? "JUDGEMENTS · LIVE" : "JUDGEMENTS",
+					liveDot: Boolean(judgeData?.live),
+					pos: positions.judgements,
+					collapsed: Boolean(collapsedMap.judgements),
+					miniSummary: miniJudge,
+					onClose: () => onUpdateRefreshCfg?.({ hudJudgements: false }),
+				},
+				!judgeData
+					? h("div", { className: "hud-sub" }, "等待进入游玩界面或同步上局战绩...")
+					: h(
+							React.Fragment,
+							null,
+							h(
+								"div",
+								{ className: "hud-sub", title: judgeData.title },
+								`${judgeData.live ? "Live" : "Last map"} · ${judgeData.title}`,
+							),
+							judgeRows.length > 0
+								? h(
+										"div",
+										{ className: "hud-jlist" },
+										judgeRows.map((name) => {
+											const cnt = judgeData.counts[name] || 0;
+											const sharePct = totalJudgeNotes > 0 ? clamp((cnt / totalJudgeNotes) * 100, 0, 100) : 0;
+											return h(
+												"div",
+												{ key: name, className: "hud-jitem" },
+												cnt > 0 && h("span", { className: "hud-jbar", style: { width: `${sharePct.toFixed(1)}%`, background: HUD_JUDGE_COLORS[name] } }),
+												h("span", { className: "hud-jname", style: { color: HUD_JUDGE_COLORS[name] } }, name),
+												h("span", { className: "hud-jval", style: name === "MISS" && cnt > 0 ? { color: HUD_JUDGE_COLORS.MISS } : undefined }, fmtCompactInt(cnt)),
+											);
+										}),
+									)
+								: h(
+										"div",
+										{ className: "hud-sub" },
+										`MISS ${fmtCompactInt(judgeData.counts?.MISS || 0)} · 进入游玩页或联网后显示全判定分布`,
+									),
+							h("div", { className: "hud-divider" }),
+							h(
+								"div",
+								{ className: "hud-foot-row" },
+								h(
+									"span",
+									null,
+									`${judgeData.accuracy != null ? `${judgeData.accuracy.toFixed(2)}%` : "--%"}${judgeData.maxCombo > 0 ? ` · max ${fmtCompactInt(judgeData.maxCombo)}x` : ""}`,
+								),
+								refreshCfg?.hudShowMapa && mapaText && h("span", { style: { color: "#ffe88a", fontSize: "10.5px", fontWeight: 700 }, title: "黄彩比 (MARVELOUS : PERFECT)" }, `MA ${mapaText}`),
+							),
+							h(
+								"div",
+								{ className: "hud-foot-row" },
+								h(
+									"span",
+									{ style: { color: "var(--fg-1)", fontWeight: 700 } },
+									resolvedJudgePp != null
+										? `${Math.round(resolvedJudgePp).toLocaleString()}pp${judgeData.live && Number.isFinite(judgeData.fcPp) && judgeData.fcPp > resolvedJudgePp + 1 ? ` · FC ${Math.round(judgeData.fcPp).toLocaleString()}` : ""}`
+										: "--pp",
+								),
+								h("span", { style: { color: "var(--fg-3)", fontSize: "10.5px" } }, `${Number(judgeData.rate || 1).toFixed(2)}x ${judgeData.mods || "NM"}`),
+							),
+						),
+			),
+		showNP &&
+			h(
+				HudCard,
+				{
+					...sharedCardProps,
+					id: "nowPlaying",
+					cardRef: bindCardRef("nowPlaying"),
+					title: "NOW PLAYING",
+					liveDot: Boolean(nowPlaySnap?.active),
+					pos: positions.nowPlaying,
+					collapsed: Boolean(collapsedMap.nowPlaying),
+					miniSummary: miniNowPlay,
+					onClose: () => onUpdateRefreshCfg?.({ hudNowPlaying: false }),
+				},
+				nowPlaySnap?.active
+					? h(
+							React.Fragment,
+							null,
+							h("div", { className: "hud-np-song", title: `${nowPlaySnap.title}${nowPlaySnap.version ? ` [${nowPlaySnap.version}]` : ""}` }, `${nowPlaySnap.title}${nowPlaySnap.version ? ` [${nowPlaySnap.version}]` : ""}`),
+							h("div", { className: "hud-pbar" }, h("div", { className: "hud-pfill", style: { width: `${nowPlaySnap.pct.toFixed(1)}%` } })),
+							h(
+								"div",
+								{ className: "hud-foot-row" },
+								h("span", { style: { color: "var(--fg-1)", fontWeight: 700 } }, `${fmtTime(nowPlaySnap.leftSec)} left`),
+								h(
+									"span",
+									{ style: { display: "inline-flex", alignItems: "center", gap: "5px" } },
+									h("span", { style: { fontSize: "10.5px", color: "var(--fg-3)" } }, `${nowPlaySnap.rate.toFixed(2)}x${nowPlaySnap.mods ? ` ${nowPlaySnap.mods}` : ""}${nowPlaySnap.sr > 0 ? ` · ★${nowPlaySnap.sr.toFixed(2)}` : ""}`),
+									nowPlaySnap.pred &&
+										h(
+											"span",
+											{
+												style: {
+													fontSize: "10px", fontWeight: 800, padding: "0 4px", borderRadius: "3px",
+													color: nowPlaySnap.pred.status === "fail" ? "#ff7a90" : "#2dd4a0",
+													background: nowPlaySnap.pred.status === "fail" ? "rgb(248 113 113 / 16%)" : "rgb(45 212 160 / 16%)",
+												},
+											},
+											nowPlaySnap.pred.status === "fail" ? "FAIL" : "PASS",
+										),
+								),
+							),
+						)
+					: h(
+							React.Fragment,
+							null,
+							h("div", { className: "hud-sub" }, data?.latestPlay ? `上局：${data.latestPlay.title}` : "当前空闲，等待开始下一曲..."),
+							h("div", { className: "hud-pbar" }, h("div", { className: "hud-pfill", style: { width: "0%" } })),
+							h("div", { className: "hud-foot-row" }, h("span", null, "Idle"), h("span", { style: { color: "var(--fg-3)", fontSize: "10.5px" } }, "等待排程")),
+						),
+			),
+		showNL &&
+			h(
+				HudCard,
+				{
+					...sharedCardProps,
+					id: "nextLevel",
+					cardRef: bindCardRef("nextLevel"),
+					title: refreshCfg?.hudNextMode === "prestige" ? "NEXT PRESTIGE" : "NEXT LEVEL",
+					liveDot: false,
+					pos: positions.nextLevel,
+					collapsed: Boolean(collapsedMap.nextLevel),
+					miniSummary: miniNextLv,
+					onClose: () => onUpdateRefreshCfg?.({ hudNextLevel: false }),
+				},
+				!nextLevelData.items.length
+					? h("div", { className: "hud-sub" }, nextLevelData.sourceNote || "当前队列暂无有效技能产出")
+					: h(
+							React.Fragment,
+							null,
+							h(
+								"div",
+								{ className: "hud-nl-list" },
+								nextLevelData.items.map((it) =>
+									h(
+										"div",
+										{ key: it.skill, className: "hud-nl-row", title: `${SKILL_LABELS[it.skill] || it.label} · Lv.${it.level} → Lv.${it.goalLv}` },
+										h("span", { className: "hud-nl-sk" }, it.label),
+										h("span", { className: "hud-nl-lv" }, `Lv ${it.level}`),
+										h("span", { className: `hud-nl-eta${it.isReady ? " is-ready" : ""}${it.isThisMap ? " is-this-map" : ""}` }, it.text),
+									),
+								),
+							),
+							h("div", { className: "hud-nl-note" }, nextLevelData.sourceNote),
+						),
+			),
+		showTP && thermalPaceData &&
+			h(
+				HudCard,
+				{
+					...sharedCardProps,
+					id: "thermalPace",
+					cardRef: bindCardRef("thermalPace"),
+					title: "THERMAL PACE",
+					liveDot: thermalPaceData.hasLiveWu,
+					pos: positions.thermalPace,
+					collapsed: Boolean(collapsedMap.thermalPace),
+					miniSummary: miniThermal,
+					onClose: () => onUpdateRefreshCfg?.({ hudThermalPace: false }),
+				},
+				h(
+					"div",
+					{ className: "hud-foot-row" },
+					h("span", { style: { fontWeight: 700, color: tpStage?.id === "peak" ? "var(--mint)" : tpStage?.id === "fatigued" ? "#ff7a90" : tpStage?.id === "cold" ? "#60a5fa" : "var(--gold)" } }, tpStage?.label?.split(" ")[0] || "Peak"),
+					h("span", { style: { color: "var(--fg-1)", fontWeight: 700 } }, `${thermalPaceData.barPct}% of the bar`),
+				),
+				h(
+					"div",
+					{ className: "hud-tp-segs", title: `当前热身条 ${thermalPaceData.barPct}% · ${thermalPaceData.sourceNote}` },
+					[0, 1, 2, 3].map((i) => h("span", { key: i, className: `hud-tp-seg${i === tpSegIdx ? ` ${tpSegActiveCls}` : ""}` })),
+					h("span", { className: "hud-tp-needle", style: { left: `${clamp(thermalPaceData.barPct, 2, 98)}%` } }),
+				),
+				h("div", { className: "hud-divider" }),
+				h(
+					"div",
+					{ className: "hud-foot-row" },
+					h("span", { style: { color: "var(--fg-3)" } }, "XP kept"),
+					h("span", { style: { color: thermalPaceData.xpKeptPct < 95 ? "#ff7a90" : "var(--mint)", fontWeight: 800 } }, `${thermalPaceData.xpKeptPct}%`),
+				),
+				h(
+					"div",
+					{ className: "hud-foot-row" },
+					h("span", { style: { color: "var(--fg-3)" } }, thermalPaceData.peakLabel),
+					h("span", { style: { color: "var(--fg-1)", fontWeight: 700 } }, thermalPaceData.peakValue),
+				),
+				h(
+					"div",
+					{ className: "hud-foot-row" },
+					h("span", { style: { color: "var(--fg-3)" } }, "Fatigued from"),
+					h("span", { style: { color: thermalPaceData.fatigueValue === "Not at this pace" ? "var(--mint)" : "#ff8ab7", fontWeight: 700 } }, thermalPaceData.fatigueValue),
+				),
+			),
+	);
+}
+
+// ─── Dedicated Settings & Preferences Center Tab ────────────────────────────
+function SettingsTab({ refreshCfg, chartStats, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onOpenGuide }) {
+	const [confirmReset, setConfirmReset] = React.useState(false);
+	const [toastMsg, setToastMsg] = React.useState("");
+	const [toastErr, setToastErr] = React.useState(false);
+	const [showImportBox, setShowImportBox] = React.useState(false);
+	const [importText, setImportText] = React.useState("");
+	const fileInputRef = React.useRef(null);
+	const flashTimerRef = React.useRef(null);
+
+	React.useEffect(() => {
+		return () => {
+			if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+		};
+	}, []);
+
+	const flash = (msg, isErr = false) => {
+		if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+		setToastMsg(msg);
+		setToastErr(isErr);
+		flashTimerRef.current = setTimeout(() => {
+			flashTimerRef.current = null;
+			setToastMsg("");
+			setToastErr(false);
+		}, 3200);
+	};
+
+	const handleExportJson = () => {
+		const bundle = exportSkillPilotBundle();
+		const text = JSON.stringify(bundle, null, 2);
+		downloadJsonFile(`skillpilot-config-${new Date().toISOString().slice(0, 10)}.json`, text);
+		flash(`已导出全局配置迁移包（含偏好、HUD 坐标、${bundle.data.playlistBackups.length} 条歌单备份与 ${bundle.data.offlineHistory.length} 条离线战报）。`);
+	};
+
+	const handleCopyJson = async () => {
+		const bundle = exportSkillPilotBundle();
+		const ok = await copyText(JSON.stringify(bundle));
+		flash(ok ? "已将完整配置与备份箱 JSON 复制到剪贴板。" : "剪贴板写入受限，请改用「导出 JSON 文件」。", !ok);
+	};
+
+	const applyImportedJson = (raw) => {
+		const res = validateAndImportSkillPilotBundle(raw);
+		if (!res.ok) {
+			flash(res.error || "导入失败：配置包格式无效。", true);
+			return;
+		}
+		onImportBundle?.(res);
+		setShowImportBox(false);
+		setImportText("");
+		const parts = [];
+		if (res.applied.prefs) parts.push("偏好设置");
+		if (res.applied.hudPositions) parts.push("HUD 布局");
+		if (res.applied.backupsCount != null) parts.push(`${res.applied.backupsCount} 条歌单备份`);
+		if (res.applied.historyCount != null) parts.push(`${res.applied.historyCount} 条离线战报`);
+		if (res.applied.snapshotsCount != null) parts.push(`${res.applied.snapshotsCount} 天演进快照`);
+		flash(`配置迁入成功并已实时生效：${parts.join("、") || "已同步"}。`);
+	};
+
+	const handleFilePick = (e) => {
+		const file = e.target?.files?.[0];
+		if (!file) return;
+		const reader = new FileReader();
+		reader.onload = () => {
+			applyImportedJson(String(reader.result || ""));
+			if (fileInputRef.current) fileInputRef.current.value = "";
+		};
+		reader.onerror = () => flash("读取本地 JSON 文件失败。", true);
+		reader.readAsText(file);
+	};
+
+	const renderSwitch = (on, onClick, onLbl = "已开启", offLbl = "已关闭") =>
+		h("button", { className: `switch-btn ${on ? "on" : ""}`, onClick }, on ? onLbl : offLbl);
+
+	const enabledHudCnt = [refreshCfg.hudJudgements, refreshCfg.hudNowPlaying, refreshCfg.hudNextLevel, refreshCfg.hudThermalPace].filter(Boolean).length;
+	const masterHidden = Boolean(refreshCfg.hudMasterHide);
+
+	return h(
+		"div",
+		{ className: "settings-page" },
+		toastMsg &&
+			h(
+				"div",
+				{
+					className: "settings-toast",
+					style: toastErr ? { background: "rgb(248 113 113 / 12%)", borderColor: "rgb(248 113 113 / 38%)", color: "#fca5a5" } : undefined,
+				},
+				h("span", { className: `sdot ${toastErr ? "sdot-fail" : "sdot-pass"}` }),
+				h("span", null, toastMsg),
+			),
+		h(
+			"div",
+			{ className: "settings-banner" },
+			h(
+				"div",
+				{ style: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } },
+				h("span", { className: "badge" }, masterHidden ? "HUD 总开关: 暂时隐藏" : `HUD 运行中: ${enabledHudCnt}/4`),
+				h("span", { style: { fontSize: "12px", color: "var(--fg-2)" } }, "悬浮卡支持磁性吸附拖拽与「双击标题栏」折叠单行迷你胶囊，全部偏好实时落盘。"),
+			),
+			h(
+				"div",
+				{ style: { display: "flex", alignItems: "center", gap: "6px" } },
+				h(
+					"button",
+					{
+						className: `btn btn-xs ${!masterHidden ? "btn-active" : ""}`,
+						onClick: () => onUpdateRefreshCfg({ hudMasterHide: !masterHidden }),
+					},
+					masterHidden ? "恢复显示 HUD" : "一键暂隐全部 HUD",
+				),
+				enabledHudCnt < 4 &&
+					h(
+						"button",
+						{
+							className: "btn btn-xs",
+							onClick: () => onUpdateRefreshCfg({ hudMasterHide: false, hudJudgements: true, hudNowPlaying: true, hudNextLevel: true, hudThermalPace: true }),
+						},
+						"全部开启 (4/4)",
+					),
+				h("button", { className: "btn btn-xs", onClick: () => { onResetHudPos?.(); flash("已重置 HUD 悬浮窗位置并展开全部折叠状态。"); } }, "重置悬浮窗布局"),
+			),
+		),
+		h(
+			"div",
+			{ className: "settings-grid" },
+			// ── Card 1: Floating In-Game HUD Widgets ──
+			h(
+				"section",
+				{ className: "settings-card" },
+				h(
+					"div",
+					{ className: "settings-card-head" },
+					h("span", { className: "settings-card-title" }, h("span", { className: "brand-pip" }), "常驻 HUD 悬浮窗（四张独立组件）"),
+					h("span", { className: "settings-card-sub" }, "双击标题栏折叠迷你态 · 拖拽磁性吸附"),
+				),
+				h(
+					"div",
+					{ className: "settings-card-body" },
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "JUDGEMENTS（判定分布悬浮卡）"), h("span", { className: "setting-desc" }, "游玩界面 4Hz 只读实时统计，其余界面自动回退显示上局判定、最大连击与 PP")),
+						renderSwitch(Boolean(refreshCfg.hudJudgements), () => onUpdateRefreshCfg({ hudJudgements: !refreshCfg.hudJudgements })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "NOW PLAYING（曲目进度悬浮卡）"), h("span", { className: "setting-desc" }, "实时显示当前曲目名、玫红进度条、剩余倒计时、倍速/Mods 与星数")),
+						renderSwitch(Boolean(refreshCfg.hudNowPlaying), () => onUpdateRefreshCfg({ hudNowPlaying: !refreshCfg.hudNowPlaying })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "NEXT LEVEL（队列升级倒计时悬浮卡）"), h("span", { className: "setting-desc" }, "基于 SkillPilot 热身稳态队列引擎，列出最快升级/转生的技能（含 this map 提示）")),
+						renderSwitch(Boolean(refreshCfg.hudNextLevel), () => onUpdateRefreshCfg({ hudNextLevel: !refreshCfg.hudNextLevel })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "THERMAL PACE（热身与疲劳节拍卡 · 默认关）"), h("span", { className: "setting-desc" }, "独立显示热身进度段、物理 XP 留存、预计 Peak 持续至几点与是否会进入疲劳")),
+						renderSwitch(Boolean(refreshCfg.hudThermalPace), () => onUpdateRefreshCfg({ hudThermalPace: !refreshCfg.hudThermalPace })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "NEXT LEVEL 目标 & 附加标识"), h("span", { className: "setting-desc" }, "追踪下一级/转生条数，以及 MA:PA 黄彩比与 PASS 预测角标")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "5px", flexWrap: "wrap", justifyContent: "flex-end" } },
+							h(
+								"div",
+								{ className: "seg" },
+								[["next", "下一级"], ["prestige", "转生"]].map(([id, lbl]) =>
+									h("button", { key: id, className: (refreshCfg.hudNextMode || "next") === id ? "on" : "", onClick: () => onUpdateRefreshCfg({ hudNextMode: id }) }, lbl),
+								),
+							),
+							h(
+								"div",
+								{ className: "seg" },
+								[3, 4, 5].map((n) =>
+									h("button", { key: n, className: (refreshCfg.hudNextCount || 3) === n ? "on" : "", onClick: () => onUpdateRefreshCfg({ hudNextCount: n }) }, `${n}条`),
+								),
+							),
+							h("button", { className: `btn btn-xs ${refreshCfg.hudShowMapa ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ hudShowMapa: !refreshCfg.hudShowMapa }) }, "MA:PA"),
+							h("button", { className: `btn btn-xs ${refreshCfg.hudShowPassBadge ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ hudShowPassBadge: !refreshCfg.hudShowPassBadge }) }, "PASS标"),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "悬浮窗外观（透明度 & 缩放）"), h("span", { className: "setting-desc" }, "按屏幕分辨率与个人偏好微调悬浮卡大小与背景通透度")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "6px", flexWrap: "wrap", justifyContent: "flex-end" } },
+							h(
+								"div",
+								{ className: "seg" },
+								[65, 80, 92, 100].map((v) =>
+									h("button", { key: v, className: (refreshCfg.hudOpacity ?? 92) === v ? "on" : "", onClick: () => onUpdateRefreshCfg({ hudOpacity: v }) }, `${v}%`),
+								),
+							),
+							h(
+								"div",
+								{ className: "seg" },
+								[85, 95, 100, 110].map((v) =>
+									h("button", { key: v, className: (refreshCfg.hudScale || 100) === v ? "on" : "", onClick: () => onUpdateRefreshCfg({ hudScale: v }) }, `${v}%`),
+								),
+							),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "布局交互（磁性吸附 / 锁定 / 开面板隐藏）"), h("span", { className: "setting-desc" }, "磁性吸附自动对齐屏幕边缘与相邻卡片（8px 间距）；双击任意标题栏可折叠")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "5px", flexWrap: "wrap", justifyContent: "flex-end" } },
+							h("button", { className: `btn btn-xs ${refreshCfg.hudSnap !== false ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ hudSnap: refreshCfg.hudSnap === false }) }, "磁性吸附"),
+							h("button", { className: `btn btn-xs ${refreshCfg.hudLocked ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ hudLocked: !refreshCfg.hudLocked }) }, refreshCfg.hudLocked ? "已锁定" : "允许拖拽"),
+							h("button", { className: `btn btn-xs ${refreshCfg.hudHideInPanel ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ hudHideInPanel: !refreshCfg.hudHideInPanel }) }, "开面板隐藏"),
+							h("button", { className: "btn btn-xs", onClick: () => { onResetHudPos?.(); flash("已重置 HUD 悬浮窗坐标并展开全部卡片。"); } }, "重置"),
+						),
+					),
+				),
+			),
+
+			// ── Card 2: Peak Planner Default Parameters ──
+			h(
+				"section",
+				{ className: "settings-card" },
+				h(
+					"div",
+					{ className: "settings-card-head" },
+					h("span", { className: "settings-card-title" }, "Peak 智能编排默认参数"),
+					h("span", { className: "settings-card-sub" }, "新打开编排页时的默认排程约束"),
+				),
+				h(
+					"div",
+					{ className: "settings-card-body" },
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "默认挂机排程时长"), h("span", { className: "setting-desc" }, "控制 Peak 智能编排默认生成的歌单目标总时长")),
+						h(
+							"div",
+							{ className: "seg" },
+							[4, 8, 12, 24].map((hr) =>
+								h("button", { key: hr, className: (refreshCfg.defaultPlanHours || 12) === hr ? "on" : "", onClick: () => onUpdateRefreshCfg({ defaultPlanHours: hr }) }, `${hr}h`),
+							),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "默认启用 Peak 恒温闭环"), h("span", { className: "setting-desc" }, "自动交替穿插物理升温图与慢速/非物理降温图，将热身锁定在 40%–60%")),
+						renderSwitch(refreshCfg.defaultKeepPeak !== false, () => onUpdateRefreshCfg({ defaultKeepPeak: refreshCfg.defaultKeepPeak === false })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "7K 默认自动补 RT（抗 Mindblock）"), h("span", { className: "setting-desc" }, "对受 Mindblock 衰减影响的 7K 技能谱面自动附加 Random Mod")),
+						renderSwitch(refreshCfg.defaultAutoRT !== false, () => onUpdateRefreshCfg({ defaultAutoRT: refreshCfg.defaultAutoRT === false })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "非免疫技能单曲连刷上限"), h("span", { className: "setting-desc" }, "限制 Accuracy / Focus / SV / Memory 等吃衰减谱面的单曲最大出现次数")),
+						h(
+							"div",
+							{ className: "seg" },
+							[3, 6, 8].map((n) =>
+								h("button", { key: n, className: (refreshCfg.defaultMaxNonImm || 6) === n ? "on" : "", onClick: () => onUpdateRefreshCfg({ defaultMaxNonImm: n }) }, `≤${n}次`),
+							),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "免疫技能单曲连刷上限"), h("span", { className: "setting-desc" }, "限制 Speed / Jacks / LN / Stamina 等免疫衰减谱面的单曲最大出现次数")),
+						h(
+							"div",
+							{ className: "seg" },
+							[5, 10, 15, 20].map((n) =>
+								h("button", { key: n, className: (refreshCfg.defaultMaxImm || 10) === n ? "on" : "", onClick: () => onUpdateRefreshCfg({ defaultMaxImm: n }) }, `≤${n}次`),
+							),
+						),
+					),
+				),
+			),
+
+			// ── Card 3: Sync Strategy, Launcher & Offline Reports ──
+			h(
+				"section",
+				{ className: "settings-card" },
+				h(
+					"div",
+					{ className: "settings-card-head" },
+					h("span", { className: "settings-card-title" }, "数据同步、悬浮球与离线战报"),
+					h("span", { className: "settings-card-sub" }, "快捷键始终为 Ctrl + Shift + K / Esc"),
+				),
+				h(
+					"div",
+					{ className: "settings-card-body" },
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "每局结算自动刷新"), h("span", { className: "setting-desc" }, "完曲后自动同步本地 SQLite 战绩与实时 Warm-up（面板收起时按 30s 节流防卡顿）")),
+						renderSwitch(Boolean(refreshCfg.onPlayEnd), () => onUpdateRefreshCfg({ onPlayEnd: !refreshCfg.onPlayEnd })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "#maps 新下载 7K 谱面后台巡检"), h("span", { className: "setting-desc" }, "每 2 分钟轻量检查新下载的 7K 谱面并在悬浮球提示 +N 新图")),
+						renderSwitch(Boolean(refreshCfg.watchMaps), () => onUpdateRefreshCfg({ watchMaps: !refreshCfg.watchMaps })),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "定时全量刷新间隔"), h("span", { className: "setting-desc" }, "默认关闭以保持零性能开销；如需长时挂机自动刷新可选 5m/15m")),
+						h(
+							"div",
+							{ className: "seg" },
+							[[0, "关闭"], [60, "1m"], [300, "5m"], [900, "15m"]].map(([sec, lbl]) =>
+								h("button", { key: sec, className: refreshCfg.intervalSec === sec ? "on" : "", onClick: () => onUpdateRefreshCfg({ intervalSec: sec }) }, lbl),
+							),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "挂机哨兵轻提醒（4h 同项防打扰冷却）"), h("span", { className: "setting-desc" }, "在逼近疲劳红线（≥285m）、连败 ≥3 局、智能推荐转生或出现高 ROI 可购基因时给出可静音轻提醒")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "5px", flexWrap: "wrap", justifyContent: "flex-end", flexShrink: 0 } },
+							renderSwitch(refreshCfg.sentinelEnabled !== false, () => onUpdateRefreshCfg({ sentinelEnabled: refreshCfg.sentinelEnabled === false })),
+							refreshCfg.sentinelEnabled !== false &&
+								h(
+									React.Fragment,
+									null,
+									h("button", { className: `btn btn-xs ${refreshCfg.sentinelFatigue !== false ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ sentinelFatigue: refreshCfg.sentinelFatigue === false }) }, "疲劳预警"),
+									h("button", { className: `btn btn-xs ${refreshCfg.sentinelFailStreak !== false ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ sentinelFailStreak: refreshCfg.sentinelFailStreak === false }) }, "连败熔断"),
+									h("button", { className: `btn btn-xs ${refreshCfg.sentinelPrestige ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ sentinelPrestige: !refreshCfg.sentinelPrestige }) }, "可转生"),
+									h("button", { className: `btn btn-xs ${refreshCfg.sentinelGene ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ sentinelGene: !refreshCfg.sentinelGene }) }, "高ROI基因"),
+								),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "离线收益弹窗提醒与位置"), h("span", { className: "setting-desc" }, "重开游戏时自动汇总离线期间总 XP 进账并弹出战报卡片")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "6px", flexShrink: 0 } },
+							renderSwitch(Boolean(refreshCfg.offlinePopup), () => onUpdateRefreshCfg({ offlinePopup: !refreshCfg.offlinePopup })),
+							h(
+								"div",
+								{ className: "seg" },
+								[["top-right", "右上角"], ["center", "居中"]].map(([pos, lbl]) =>
+									h("button", { key: pos, className: (refreshCfg.popupPos || "top-right") === pos ? "on" : "", onClick: () => onUpdateRefreshCfg({ popupPos: pos }) }, lbl),
+								),
+							),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "屏幕边缘贴边悬浮球（SkillPilot 胶囊）"), h("span", { className: "setting-desc" }, "隐藏后仍可随时按 Ctrl + Shift + K 呼出战术控制台")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "6px", flexShrink: 0 } },
+							renderSwitch(refreshCfg.showLauncher !== false, () => onUpdateRefreshCfg({ showLauncher: refreshCfg.showLauncher === false })),
+							h("button", { className: "btn btn-xs", onClick: () => { onResetLauncherPos?.(); flash("悬浮球已归位至左侧屏幕边缘 78%。"); } }, "归位"),
+						),
+					),
+				),
+			),
+
+			// ── Card 4: Dedicated .osu Physics Cache & Maintenance ──
+			h(
+				"section",
+				{ className: "settings-card" },
+				h(
+					"div",
+					{ className: "settings-card-head" },
+					h("span", { className: "settings-card-title" }, "本地 .osu 物理缓存库 & 系统维护"),
+					h("span", { className: "settings-card-sub" }, "独立 IndexedDB · 支撑体检/冲榜/雷达"),
+				),
+				h(
+					"div",
+					{ className: "settings-card-body" },
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "缓存容量上限（重启游戏生效）"), h("span", { className: "setting-desc" }, "7K 曲库推荐 64MB；全库超 2000 首谱面可调至 128MB / 256MB")),
+						h(
+							"div",
+							{ className: "seg" },
+							[16, 32, 64, 128, 256].map((mb) =>
+								h("button", { key: mb, className: (refreshCfg.cacheCapMb || 64) === mb ? "on" : "", onClick: () => onUpdateRefreshCfg({ cacheCapMb: mb }) }, `${mb}MB`),
+							),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h(
+							"div",
+							{ className: "setting-info" },
+							h("span", { className: "setting-title" }, "当前建模覆盖率与空间占用"),
+							h(
+								"span",
+								{ className: "setting-desc" },
+								chartStats
+									? `已用 ${chartStats.mb.toFixed(2)} / ${chartStats.capMb} MB · 已建模 ${chartStats.modeledLocal}/${chartStats.totalLocal} 首${chartStats.building ? " (后台建模中...)" : ""}`
+									: "独立缓存库就绪",
+							),
+						),
+						h(
+							"div",
+							{ style: { display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 } },
+							(refreshCfg.cacheCapMb || 64) !== ACTIVE_CACHE_CAP_MB &&
+								h("span", { className: "pill pill-risk" }, `${refreshCfg.cacheCapMb}MB 重启生效`),
+							h("button", { className: "btn btn-xs btn-primary", disabled: chartStats?.building, onClick: onRebuildCharts }, chartStats?.building ? "建模中..." : "立即全库建模"),
+							h("button", { className: "btn btn-xs", onClick: () => { onClearCharts?.(); flash("已清空独立 .osu 物理缓存库。"); } }, "清空缓存"),
+						),
+					),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "全局配置与备份箱迁移（JSON）"), h("span", { className: "setting-desc" }, "一键打包导出偏好、HUD 坐标、悬浮球位置、歌单备份箱与离线战报，换机秒级恢复")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "5px", flexWrap: "wrap", justifyContent: "flex-end", flexShrink: 0 } },
+							h("input", { ref: fileInputRef, type: "file", accept: ".json,application/json", style: { display: "none" }, onChange: handleFilePick }),
+							h("button", { className: "btn btn-xs btn-primary", onClick: handleExportJson }, "导出 JSON"),
+							h("button", { className: "btn btn-xs", onClick: handleCopyJson }, "复制"),
+							h("button", { className: `btn btn-xs ${showImportBox ? "btn-active" : ""}`, onClick: () => setShowImportBox((v) => !v) }, showImportBox ? "收起导入" : "导入 JSON"),
+						),
+					),
+					showImportBox &&
+						h(
+							"div",
+							{ className: "cfg-import-box" },
+							h("textarea", {
+								className: "cfg-import-area",
+								value: importText,
+								onMouseDown: grabFocus,
+								onChange: (e) => setImportText(e.target.value),
+								placeholder: "在此粘贴 SkillPilotConfigBundle JSON，或点击下方「选择 .json 文件」直接导入...",
+							}),
+							h(
+								"div",
+								{ style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" } },
+								h("button", { className: "btn btn-xs", onClick: () => fileInputRef.current?.click() }, "选择 .json 文件"),
+								h(
+									"div",
+									{ style: { display: "flex", gap: "6px" } },
+									h("button", { className: "btn btn-xs", onClick: () => { setShowImportBox(false); setImportText(""); } }, "取消"),
+									h("button", { className: "btn btn-xs btn-primary", onClick: () => applyImportedJson(importText) }, "校验并立即应用"),
+								),
+							),
+						),
+					h(
+						"div",
+						{ className: "setting-item" },
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "快速上手指南与出厂重置"), h("span", { className: "setting-desc" }, "随时重温核心功能指引，或将所有偏好设置与悬浮窗坐标恢复默认")),
+						h(
+							"div",
+							{ style: { display: "flex", gap: "6px", flexShrink: 0 } },
+							h("button", { className: "btn btn-xs", onClick: onOpenGuide }, "打开使用指南"),
+							!confirmReset
+								? h("button", { className: "btn btn-xs", onClick: () => setConfirmReset(true) }, "恢复默认设置")
+								: h(
+										"button",
+										{
+											className: "btn btn-xs btn-primary",
+											onClick: () => {
+												setConfirmReset(false);
+												onResetAllPrefs?.();
+												flash("已恢复全部设置与悬浮窗布局至出厂默认值。");
+											},
+										},
+										"确认恢复默认？",
+									),
+						),
+					),
+				),
+			),
+		),
+	);
+}
+
+function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersion, chartStats, offlineHistory, initialTab, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onNotifyAction, onOpenGuide, onClose }) {
 	const skills = data?.skills || SKILLS_7K;
 	const [tab, setTab] = React.useState(initialTab || "planner");
-	const [showSettings, setShowSettings] = React.useState(false);
 	const [focusSkillReq, setFocusSkillReq] = React.useState(null);
 	React.useEffect(() => {
 		if (initialTab) setTab(initialTab);
@@ -8516,10 +12259,14 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 	const allNavItems = NAV_GROUPS.flatMap((g) => g.items);
 	const curNav = allNavItems.find((x) => x.id === tab) || allNavItems[0];
 
+	const hudEnabledCnt = [refreshCfg?.hudJudgements, refreshCfg?.hudNowPlaying, refreshCfg?.hudNextLevel, refreshCfg?.hudThermalPace].filter(Boolean).length;
+	const hudMuted = Boolean(refreshCfg?.hudMasterHide);
+
 	const getNavBadge = (id) => {
 		if (id === "newmaps" && data?.newMaps?.length) return { text: String(data.newMaps.length), hot: true };
 		if (id === "offline" && offlineHistory?.length) return { text: String(offlineHistory.length), hot: false };
 		if (id === "share" && data?.nativePlaylists?.length) return { text: String(data.nativePlaylists.length), hot: false };
+		if (id === "settings") return { text: hudMuted ? "隐" : `${hudEnabledCnt}/4`, hot: false };
 		return null;
 	};
 
@@ -8541,7 +12288,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 						"div",
 						{ className: "brand-row" },
 						h("h1", { className: "brand-name" }, h("span", { className: "brand-pip" }), "SkillPilot"),
-						h("span", { className: "badge" }, data ? `${data.ruleset === "mania4k" ? "4K" : "7K"} · 2.5` : "v2.5"),
+						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.9"),
 					),
 					data &&
 						h(
@@ -8625,9 +12372,16 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 					{ className: "rail-foot" },
 					h(
 						"button",
-						{ className: `btn ${showSettings ? "btn-active" : ""}`, onClick: () => setShowSettings((v) => !v), title: "展开/收起自动刷新与后台监测设置" },
-						h(Icon, { name: "gear", size: 13 }),
-						"刷新设置",
+						{
+							className: `btn ${!hudMuted && hudEnabledCnt > 0 ? "btn-active" : ""}`,
+							onClick: () => {
+								if (hudEnabledCnt === 0) setTab("settings");
+								else onUpdateRefreshCfg?.({ hudMasterHide: !hudMuted });
+							},
+							title: hudEnabledCnt === 0 ? "前往开启 HUD 悬浮窗" : "一键暂时隐藏 / 恢复显示桌面常驻 HUD 悬浮窗（不丢失单卡开关状态）",
+						},
+						h(Icon, { name: "hud", size: 13 }),
+						hudEnabledCnt === 0 ? "HUD: 关" : (hudMuted ? "HUD: 已隐" : `HUD: ${hudEnabledCnt}/4`),
 					),
 					h(
 						"button",
@@ -8663,74 +12417,27 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 					),
 					h("button", { className: "close-btn", onClick: onClose, title: "关闭面板 (Esc)" }, h(Icon, { name: "close", size: 14 })),
 				),
-				showSettings &&
-					h(
-						"div",
-						{ className: "settings-drawer" },
-						h(
-							"div",
-							{ className: "settings-row" },
-							h("span", { className: "ctrl-label" }, "刷新策略"),
-							h(
-								"button",
-								{ className: `btn btn-xs ${refreshCfg.onPlayEnd ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ onPlayEnd: !refreshCfg.onPlayEnd }) },
-								refreshCfg.onPlayEnd ? "每局结算刷新: 开 (面板关闭时静默)" : "每局结算刷新: 关",
-							),
-							h(
-								"button",
-								{ className: `btn btn-xs ${refreshCfg.watchMaps ? "btn-active" : ""}`, onClick: () => onUpdateRefreshCfg({ watchMaps: !refreshCfg.watchMaps }) },
-								refreshCfg.watchMaps ? "#maps 新图巡检 (2m): 开" : "#maps 新图巡检: 关",
-							),
-							h(
-								"div",
-								{ className: "seg", title: "定时自动刷新间隔（默认关闭以保持零卡顿）" },
-								[[0, "定时: 关"], [60, "1m"], [300, "5m"], [900, "15m"]].map(([sec, lbl]) =>
-									h("button", { key: sec, className: refreshCfg.intervalSec === sec ? "on" : "", onClick: () => onUpdateRefreshCfg({ intervalSec: sec }) }, lbl),
-								),
-							),
-							h("span", { className: "spacer" }),
-							h("span", { className: "meta-bar" }, "快捷键: Ctrl + Shift + K"),
-							h("button", { className: "btn btn-xs", onClick: () => setShowSettings(false) }, "收起"),
-						),
-						h(
-							"div",
-							{ className: "settings-row" },
-							h("span", { className: "ctrl-label" }, ".osu 物理缓存库"),
-							h(
-								"div",
-								{ className: "seg", title: "独立 IndexedDB 物理建模缓存上限（调整后重启游戏生效）" },
-								[16, 32, 64, 128, 256].map((mb) =>
-									h("button", { key: mb, className: (refreshCfg.cacheCapMb || 64) === mb ? "on" : "", onClick: () => onUpdateRefreshCfg({ cacheCapMb: mb }) }, `${mb}MB`),
-								),
-							),
-							chartStats &&
-								h(
-									"div",
-									{ className: "cache-meter", title: `空间占用 ${(chartStats.mb / Math.max(1, chartStats.capMb) * 100).toFixed(1)}% · 建模覆盖 ${chartStats.modeledLocal}/${chartStats.totalLocal}` },
-									h("div", { className: "cache-fill", style: { width: `${clamp(chartStats.totalLocal > 0 ? Math.round((chartStats.modeledLocal / chartStats.totalLocal) * 100) : 0, 2, 100)}%` } }),
-								),
-							h(
-								"span",
-								{ className: "meta-bar" },
-								chartStats
-									? `已用 ${chartStats.mb.toFixed(2)} / ${chartStats.capMb} MB · 已建模 ${chartStats.modeledLocal}/${chartStats.totalLocal} 首${chartStats.building ? " (后台建模中...)" : ""}`
-									: "独立缓存库就绪",
-							),
-							(refreshCfg.cacheCapMb || 64) !== ACTIVE_CACHE_CAP_MB &&
-								h("span", { className: "pill pill-risk" }, `新上限 ${refreshCfg.cacheCapMb}MB 重启生效`),
-							h("span", { className: "spacer" }),
-							h("button", { className: "btn btn-xs", disabled: chartStats?.building, onClick: onRebuildCharts }, chartStats?.building ? "建模中..." : "立即全库建模"),
-							h("button", { className: "btn btn-xs", onClick: onClearCharts }, "清空缓存"),
-						),
-					),
-				error
-					? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "数据库读取失败"), h("div", { className: "empty-desc" }, String(error)))
-					: !data
-						? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "正在加载本地 SQLite 战绩与曲库索引..."))
-						: tab === "planner"
-							? h(PlannerTab, { data, focusSkillReq, onClearFocusSkill: () => setFocusSkillReq(null), onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction, onJumpTab: setTab })
+				tab === "settings"
+					? h(SettingsTab, {
+							refreshCfg,
+							chartStats,
+							onUpdateRefreshCfg,
+							onRebuildCharts,
+							onClearCharts,
+							onResetHudPos,
+							onResetLauncherPos,
+							onResetAllPrefs,
+							onImportBundle,
+							onOpenGuide,
+						})
+					: error
+						? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "数据库读取失败"), h("div", { className: "empty-desc" }, String(error)))
+						: !data
+							? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "正在加载本地 SQLite 战绩与曲库索引..."))
+							: tab === "planner"
+								? h(PlannerTab, { data, refreshCfg, focusSkillReq, onClearFocusSkill: () => setFocusSkillReq(null), onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction, onJumpTab: setTab })
 							: tab === "skills"
-								? h(SkillsGenesTab, { data, host, onFocusSkillPlanner: handleFocusSkillPlanner, onProfileSynced })
+								? h(SkillsGenesTab, { data, host, liveWarmup, onFocusSkillPlanner: handleFocusSkillPlanner, onProfileSynced })
 								: tab === "bppush"
 									? h(BpPushTab, { data, host, chartVersion, chartStats, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction, onJumpTab: setTab })
 									: tab === "passcheck"
@@ -8738,7 +12445,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 										: tab === "share"
 											? h(ShareCodeTab, { data, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction })
 											: tab === "newmaps"
-												? h(NewMapsTab, { data, chartVersion })
+												? h(NewMapsTab, { data, chartVersion, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction })
 											: tab === "offline"
 												? h(OfflineHistoryTab, {
 														history: offlineHistory,
@@ -8873,8 +12580,11 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 }
 
 // Draggable edge-docking auto-tuck floating launcher (with zero-lag local 1s countdown)
-function FloatingLauncher({ host, newCnt, onToggle }) {
+function FloatingLauncher({ host, newCnt, hasSentinel, posVer, onToggle }) {
 	const [pos, setPos] = React.useState(() => loadLauncherPos());
+	React.useEffect(() => {
+		setPos(loadLauncherPos());
+	}, [posVer]);
 	const [dragging, setDragging] = React.useState(false);
 	const [dragOffset, setDragOffset] = React.useState({ x: 0, y: 0 });
 	const [leftText, setLeftText] = React.useState("");
@@ -8971,6 +12681,7 @@ function FloatingLauncher({ host, newCnt, onToggle }) {
 			title: "SkillPilot 战术控制台 · 单击打开，拖动可贴靠左右屏幕边缘并自动缩进 (Ctrl+Shift+K)",
 		},
 		h("span", { className: "brand-pip" }),
+		hasSentinel && h("span", { className: "sentinel-dot", title: "挂机哨兵有待查看的异常或里程碑提醒" }),
 		leftText
 			? h(React.Fragment, null, h("span", { className: "launcher-time" }, leftText), h("span", { className: "launcher-sep" }), h("span", { className: "launcher-sub" }, "SkillPilot"))
 			: h("span", null, "SkillPilot"),
@@ -8978,19 +12689,29 @@ function FloatingLauncher({ host, newCnt, onToggle }) {
 	);
 }
 
-function App({ open, initialTab, launcher, data, host, liveWarmup, loading, error, refreshCfg, chartVersion, chartStats, offlineHistory, toastSummary, actionNotice, showGuide, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onDismissToast, onNotifyAction, onDismissNotice, onOpenGuide, onCloseGuide, onOpenHistory, onToggle }) {
+function App({ open, initialTab, launcher, data, host, liveWarmup, loading, error, refreshCfg, hudPosVer, launcherPosVer, chartVersion, chartStats, offlineHistory, toastSummary, actionNotice, sentinelAlert, showGuide, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onDismissToast, onNotifyAction, onDismissNotice, onJumpSentinel, onDismissSentinel, onOpenGuide, onCloseGuide, onOpenHistory, onToggle }) {
 	const newCnt = data?.newMaps?.length || 0;
+	const showHudNow = !(open && refreshCfg?.hudHideInPanel !== false);
 
 	return h(
 		React.Fragment,
 		null,
+		showHudNow &&
+			h(HudOverlayStack, {
+				data,
+				host,
+				liveWarmup,
+				refreshCfg,
+				hudPosVer,
+				onUpdateRefreshCfg,
+			}),
 		open
 			? h(Panel, {
 					data, host, liveWarmup, loading, error, refreshCfg, chartVersion, chartStats, offlineHistory, initialTab,
-					onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onNotifyAction, onOpenGuide,
+					onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onNotifyAction, onOpenGuide,
 					onClose: onToggle,
 				})
-			: launcher && h(FloatingLauncher, { host, newCnt, onToggle }),
+			: launcher && refreshCfg?.showLauncher !== false && h(FloatingLauncher, { host, newCnt, hasSentinel: Boolean(sentinelAlert), posVer: launcherPosVer, onToggle }),
 		showGuide && h(GuideModal, { onClose: onCloseGuide }),
 		toastSummary &&
 			h(OfflineToast, {
@@ -9004,6 +12725,13 @@ function App({ open, initialTab, launcher, data, host, liveWarmup, loading, erro
 				notice: actionNotice,
 				pos: refreshCfg.popupPos,
 				onDismiss: onDismissNotice,
+			}),
+		!toastSummary && !actionNotice && sentinelAlert &&
+			h(SentinelToast, {
+				alert: sentinelAlert,
+				pos: refreshCfg.popupPos,
+				onJump: onJumpSentinel,
+				onDismiss: onDismissSentinel,
 			}),
 	);
 }
@@ -9069,6 +12797,26 @@ export const mount = (meta, host) => {
 	const overlay = createOverlay();
 	const root = client.createRoot(overlay.mountPoint);
 
+	const detectHostLiveRuleset = () => {
+		try {
+			const rs = host?.ruleset?.current?.();
+			return typeof rs === "string" && rs ? rs : "mania7k";
+		} catch {
+			return "mania7k";
+		}
+	};
+	let clientLiveRuleset = detectHostLiveRuleset();
+	const host7k = host
+		? {
+				...host,
+				ruleset: {
+					...(host.ruleset || {}),
+					current: () => "mania7k",
+				},
+				clientLiveRuleset: detectHostLiveRuleset,
+			}
+		: { ruleset: { current: () => "mania7k" }, clientLiveRuleset: detectHostLiveRuleset };
+
 	let open = false;
 	let initialTab = "planner";
 	let launcher = true;
@@ -9079,7 +12827,8 @@ export const mount = (meta, host) => {
 	let lastRefreshAt = 0;
 	let error = null;
 	let lastResultKey = "";
-	let lastRuleset = detectRuleset(host);
+	let bgFailStreak = 0;
+	let lastBgSentinelSyncAt = 0;
 	let refreshTimer = null;
 	let intervalHandle = null;
 	let mapWatchHandle = null;
@@ -9100,19 +12849,23 @@ export const mount = (meta, host) => {
 	let toastSummary = null;
 	let toastDismissed = false;
 	let actionNotice = null;
+	let sentinelAlert = null;
+	let sentinelSeen = loadSentinelSeen();
 	let showGuide = false;
 	let guideAutoShown = false;
 	try { guideAutoShown = localStorage.getItem(GUIDE_SEEN_KEY) === "1"; } catch { /* ignore */ }
 	let refreshCfg = loadPrefs();
+	let hudPosVer = 0;
+	let launcherPosVer = 0;
 	ACTIVE_CACHE_CAP_MB = clamp(Number(refreshCfg.cacheCapMb || 64), 16, 256);
 	let chartBuildTimer = null;
+	const anyHudActive = () => !refreshCfg.hudMasterHide && Boolean(refreshCfg.hudJudgements || refreshCfg.hudNowPlaying || refreshCfg.hudNextLevel || refreshCfg.hudThermalPace);
 
-	const touchClock = () => writeSessionClock(Date.now(), { ruleset: detectRuleset(host) });
+	const touchClock = () => writeSessionClock(Date.now(), { ruleset: "mania7k" });
 	touchClock();
 
 	const startChartBuild = () => {
-		const targetKeys = detectRuleset(host) === "mania4k" ? 4 : 7;
-		runBackgroundChartBuild(targetKeys, {
+		runBackgroundChartBuild(7, {
 			onBatch: () => {
 				if (open) render();
 			},
@@ -9125,14 +12878,36 @@ export const mount = (meta, host) => {
 		});
 	};
 
+	const checkSentinel = () => {
+		if (!data || !refreshCfg?.sentinelEnabled) {
+			if (sentinelAlert) {
+				sentinelAlert = null;
+				render();
+			}
+			return;
+		}
+		const { alerts } = evaluateSentinelAlerts({
+			data,
+			host: host7k,
+			liveWarmup,
+			prefs: refreshCfg,
+			seenMap: sentinelSeen,
+		});
+		const next = alerts[0] || null;
+		if ((next?.id || "") !== (sentinelAlert?.id || "")) {
+			sentinelAlert = next;
+			render();
+		}
+	};
+
 	const render = () => {
-		const targetKeys = (data?.ruleset || detectRuleset(host)) === "mania4k" ? 4 : 7;
-		const chartStats = getChartCacheStats(targetKeys);
+		const chartStats = getChartCacheStats(7);
 		root.render(h(App, {
-			open, initialTab, launcher, data, host, liveWarmup, loading, error, refreshCfg,
+			open, initialTab, launcher, data, host: host7k, liveWarmup, loading, error, refreshCfg,
+			hudPosVer, launcherPosVer,
 			chartVersion: chartCacheVersion,
 			chartStats,
-			offlineHistory, toastSummary, actionNotice, showGuide,
+			offlineHistory, toastSummary, actionNotice, sentinelAlert, showGuide,
 			onUpdateRefreshCfg: updateRefreshCfg,
 			onRebuildCharts: () => {
 				startChartBuild();
@@ -9142,6 +12917,38 @@ export const mount = (meta, host) => {
 				chartBuildAborted = true;
 				await clearChartCacheIdb();
 				if (open) render();
+			},
+			onResetHudPos: () => {
+				resetHudPositionsStorage();
+				hudPosVer++;
+				render();
+			},
+			onResetLauncherPos: () => {
+				resetLauncherPosStorage();
+				launcherPosVer++;
+				render();
+			},
+			onResetAllPrefs: () => {
+				refreshCfg = { ...DEFAULT_PREFS };
+				savePrefs(refreshCfg);
+				resetHudPositionsStorage();
+				resetLauncherPosStorage();
+				hudPosVer++;
+				launcherPosVer++;
+				restartTimers();
+				render();
+			},
+			onImportBundle: () => {
+				refreshCfg = loadPrefs();
+				offlineHistory = loadOfflineHistory();
+				if (data) {
+					data = { ...data, progressSnapshots: loadProgressSnapshots() };
+				}
+				hudPosVer++;
+				launcherPosVer++;
+				restartTimers();
+				checkSentinel();
+				render();
 			},
 			onProfileSynced: (snap) => {
 				if (snap?.warmup) liveWarmup = snap.warmup;
@@ -9198,6 +13005,25 @@ export const mount = (meta, host) => {
 				actionNotice = null;
 				render();
 			},
+			onDismissSentinel: (alertId) => {
+				if (alertId) {
+					sentinelSeen = { ...sentinelSeen, [alertId]: Date.now() };
+					saveSentinelSeen(sentinelSeen);
+				}
+				sentinelAlert = null;
+				render();
+			},
+			onJumpSentinel: (targetTab, alertId) => {
+				if (alertId) {
+					sentinelSeen = { ...sentinelSeen, [alertId]: Date.now() };
+					saveSentinelSeen(sentinelSeen);
+				}
+				sentinelAlert = null;
+				if (targetTab) initialTab = targetTab;
+				open = true;
+				render();
+				if (!data) refreshNow();
+			},
 			onOpenGuide: () => {
 				showGuide = true;
 				render();
@@ -9224,7 +13050,7 @@ export const mount = (meta, host) => {
 		if (!data) return;
 		try {
 			const { playlists: nativePlaylists, activeId: activePlaylistId } = await loadNativePlaylists(
-				data.characterId, data.ruleset, host, [],
+				data.characterId, "mania7k", host7k, [],
 			);
 			data = { ...data, nativePlaylists, activePlaylistId };
 			render();
@@ -9247,7 +13073,7 @@ export const mount = (meta, host) => {
 		if (manual || !data) render();
 		try {
 			if (forceLib) lastLibScanAt = 0;
-			const next = await analyzeDatabase(host, offlineWindow, { forceProfile: manual || forceProfile });
+			const next = await analyzeDatabase(host7k, offlineWindow, { forceProfile: manual || forceProfile });
 			data = next;
 			liveWarmup = next.warmup;
 			lastRefreshAt = Date.now();
@@ -9263,9 +13089,9 @@ export const mount = (meta, host) => {
 				}
 			}
 			if (next.allTopBids.length) {
-				const enriched = await fetchMissingMeta(host, next.allTopBids);
+				const enriched = await fetchMissingMeta(host7k, next.allTopBids);
 				if (enriched) {
-					data = await analyzeDatabase(host, offlineWindow);
+					data = await analyzeDatabase(host7k, offlineWindow);
 					liveWarmup = data.warmup;
 					if (data.offlineSummary && (data.offlineSummary.plays > 0 || data.offlineSummary.durationSec >= 300)) {
 						offlineHistory = upsertOfflineHistory(data.offlineSummary);
@@ -9280,13 +13106,13 @@ export const mount = (meta, host) => {
 		} finally {
 			loading = false;
 			render();
+			checkSentinel();
 		}
 	};
 
 	const scanMapsNow = async (manual = false) => {
 		if (!manual && document.hidden) return;
-		const targetKeys = detectRuleset(host) === "mania4k" ? 4 : 7;
-		const { added } = await scanDesktopLibrary(targetKeys, manual);
+		const { added } = await scanDesktopLibrary(7, manual);
 		// Only refresh DB if new maps were actually detected (or user clicked manual scan)
 		if (added.length) {
 			if (open) await refreshNow({ manual: true });
@@ -9317,17 +13143,21 @@ export const mount = (meta, host) => {
 	};
 
 	const updateRefreshCfg = (patch) => {
+		const wasHudActive = anyHudActive();
 		refreshCfg = { ...refreshCfg, ...patch };
 		savePrefs(refreshCfg);
 		restartTimers();
+		checkSentinel();
 		render();
+		if (!wasHudActive && anyHudActive() && (!data || dirty)) {
+			refreshNow({ manual: false });
+		}
 	};
 
 	const syncWarmupLive = async (force = false) => {
 		try {
-			const rs = detectRuleset(host);
 			const cid = data?.characterId || 0;
-			const snap = await fetchCharacterFullSnapshot(host, cid, rs, force);
+			const snap = await fetchCharacterFullSnapshot(host7k, cid, "mania7k", force);
 			if (snap?.warmup) {
 				const liveGen = host?.state?.current?.()?.genetics || snap.genetics || null;
 				const warmGenes = liveGen ? spExtractWarmGenes(liveGen) : (data?.warmProfile?.warmGenes || {});
@@ -9363,16 +13193,21 @@ export const mount = (meta, host) => {
 		else if (open) syncWarmupLive(false);
 	};
 
+	onHudMetaResolved = () => {
+		if (anyHudActive()) render();
+	};
+
 	let lastPlayKey = "";
 	try {
 		const checkState = () => {
 			const st = host?.state?.current?.();
+			const isClient7k = detectHostLiveRuleset() === "mania7k";
 			// Update lightweight liveWarmup WITHOUT cloning `data` (keeps React.useMemo intact & zero lag!)
 			const pl = st?.play;
 			const pKey = pl ? `${pl.beatmapId}:${pl.startedAt}:${pl.endsAt}` : "";
 			if (pKey !== lastPlayKey) {
 				lastPlayKey = pKey;
-				if (open && data) {
+				if (open && data && isClient7k) {
 					syncWarmupLive(false);
 				}
 			}
@@ -9382,15 +13217,29 @@ export const mount = (meta, host) => {
 			if (key !== lastResultKey) {
 				lastResultKey = key;
 				touchClock();
+				if (!isClient7k) return;
+				const resGrade = String(res.grade || "").toUpperCase();
+				const isFail = res.passed === false || resGrade === "F" || resGrade === "FAIL";
+				bgFailStreak = isFail ? (bgFailStreak + 1) : 0;
 				if (refreshCfg.onPlayEnd) {
-					if (!open) {
-						// Do NOT freeze the game in background when panel is closed; defer until user opens panel!
+					if (!open && !anyHudActive()) {
 						dirty = true;
+						if (refreshCfg.sentinelEnabled) {
+							const hitFailAlert = refreshCfg.sentinelFailStreak !== false && bgFailStreak >= 3;
+							const duePeriodicSentinel = Date.now() - lastBgSentinelSyncAt >= 180000;
+							if (hitFailAlert || duePeriodicSentinel) {
+								lastBgSentinelSyncAt = Date.now();
+								if (refreshTimer) clearTimeout(refreshTimer);
+								refreshTimer = setTimeout(() => {
+									refreshNow({ manual: false, forceProfile: false });
+								}, 1800);
+							}
+						}
 					} else {
 						if (refreshTimer) clearTimeout(refreshTimer);
 						refreshTimer = setTimeout(() => {
-							refreshNow({ manual: false, forceProfile: true });
-						}, 1500);
+							refreshNow({ manual: false, forceProfile: open });
+						}, 1800);
 					}
 				}
 			}
@@ -9400,9 +13249,10 @@ export const mount = (meta, host) => {
 		}
 		if (typeof host?.ruleset?.watch === "function") {
 			unwatchRuleset = host.ruleset.watch((rs) => {
-				if (rs && rs !== lastRuleset) {
-					lastRuleset = rs;
-					refreshNow({ manual: true, forceProfile: true });
+				const nextLive = typeof rs === "string" && rs ? rs : "mania7k";
+				if (nextLive !== clientLiveRuleset) {
+					clientLiveRuleset = nextLive;
+					if (open || anyHudActive()) render();
 				}
 			});
 		}
@@ -9451,8 +13301,7 @@ export const mount = (meta, host) => {
 		if (open) render();
 		chartBuildTimer = setTimeout(async () => {
 			try {
-				const tk = detectRuleset(host) === "mania4k" ? 4 : 7;
-				await scanDesktopLibrary(tk, false);
+				await scanDesktopLibrary(7, false);
 				startChartBuild();
 			} catch {
 				// ignore
@@ -9460,12 +13309,15 @@ export const mount = (meta, host) => {
 		}, 3500);
 	});
 	if (hasOfflineWindow) refreshNow({ manual: true });
-	else dirty = true;
-	console.log(`[SkillPilot] v2.5.0 ready — Peak Thermostat + Prestige Advisor + Focus Drift Guard + ${ACTIVE_CACHE_CAP_MB}MB .osu Cache`);
+	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
+		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
+	} else dirty = true;
+	console.log(`[SkillPilot] v2.9.0 ready — 7K Mania Exclusive · Targeted Acc/Focus Peak Engine + Sentinel + Gem Finder + HUD Pro (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {
 			touchClock();
+			onHudMetaResolved = null;
 			chartBuildAborted = true;
 			if (chartBuildTimer) clearTimeout(chartBuildTimer);
 			if (refreshTimer) clearTimeout(refreshTimer);

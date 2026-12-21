@@ -2,11 +2,11 @@
 
 # ✦ SkillPilot
 
-**专为 `oss!idle`（7K / 4K Mania）打造的原生黑曜石玫红战术挂机与冲榜控制台**
+**专为 `oss!idle`（7K Mania 专属）打造的原生黑曜石玫红战术挂机与冲榜控制台**
 
-[![Release](https://img.shields.io/badge/release-v2.5.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.9.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
 [![Auto Release CI](https://img.shields.io/github/actions/workflow/status/hinakayuki/oss-idle-SkillPilot/release.yml?branch=main&style=flat-square&label=CI%20%2F%20Release&color=10b981)](https://github.com/hinakayuki/oss-idle-SkillPilot/actions/workflows/release.yml)
-[![Rulesets](https://img.shields.io/badge/rulesets-7K%20%26%204K%20Mania-a855f7?style=flat-square)](#三大分区与八大战术版块)
+[![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#三大分区与八大战术版块)
 [![AST Safety](https://img.shields.io/badge/addonRules%20AST-0%20violations-38bdf8?style=flat-square)](#核心底层引擎特性)
 
 [**📦 下载最新完整包 (ZIP)**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/SkillPilot-latest.zip) · [**⚡ 单文件直链 (`addon.js`)**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/addon.js) · [**🖼️ 实机运行截图**](#实机运行预览) · [**🚀 30 秒安装指南**](#快速安装与更新)
@@ -17,7 +17,7 @@
 
 ## 简介
 
-**SkillPilot (`v2.5.0`)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的全栈战术辅助插件。它以原生黑曜石 × 玫红（Obsidian-Rose）视觉体系融入游戏界面，提供从 **`0–420m` 热身/疲劳恒温挂机排程**、**任意歌单稳态转生 ETA 推演与智能转生顾问**，到 **独立 `64MB` `.osu` 物理血条模拟** 与 **`BP100/200` PP / Acc 冲榜推荐** 的完整闭环，同时 **100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
+**SkillPilot (`v2.9.0` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9.0` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），内置针对 **`Accuracy`（99.5% `yt` 阈值守护 + `HR×1.1` 协同 + 100% 高腹地恒温）** 与 **`Focus`（`>driftHoldSec` 有效产 XP 窗口筛选）** 的**防衰减 / 防循环死刷 Peak 排程引擎**，同时提供 **挂机哨兵后台巡检提醒**、**未打曲库「宝藏粮图」二阶段秒级物理挖掘器**、**等比 SVG 单局 XP 柱图 & 30 天实力演进时间轴**、**四张可拖拽常驻 HUD 悬浮窗**、**5×2 对称 7K 基因环切树模拟器** 与 **全局配置 JSON 迁移**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
 
 ---
 
@@ -59,7 +59,7 @@
 ### 1. 挂机与歌单
 | 版块 | 核心能力 |
 | :--- | :--- |
-| **Peak 智能编排** | 基于官方 `0–420m` 曲线与耐力基因编排 `4 / 8 / 12 / 24h` 防冷手/防过劳歌单；内置「**智能短板**」动态勾选高斜率技能；顶部指标栏完整统计全部选中技能（含 `LN`）主刷与伴生 XP。 |
+| **Peak 智能编排** | 基于官方 `0–420m` 曲线与 `played.js` 公式编排 `4 / 8 / 12 / 24h` 恒温歌单：**专项适配 `Focus`（仅选 `>driftHoldSec` 有效产 XP 区间长曲）与 `Accuracy`（高腹地 `100%` 热身守护 `99.5%` 门槛 + `HR×1.1` 优选）**；自动扣减近 24h 已刷 `c24` 配额、隔离临崖 0XP 图，并在非免疫池不足时自动补齐免疫副产图防循环死刷。 |
 | **歌单体检预测** | 支持体检 **当前实时播放队列** 及任意已保存歌单；融合自校准血条模拟、序列热身 `fR` 折损与 `Focus` 长曲漂移检测，逐行展示通关百分比、最低血量与风险标签。 |
 | **歌单库与分享码** | 内含 `本地歌单库`、`Base64 导入 / 导出`、`历史备份箱` 三大视图；支持单曲重复次数透视、`SPPL1:` 分享码跨玩家互通与一键冷启动克隆还原。 |
 
@@ -67,14 +67,19 @@
 | 版块 | 核心能力 |
 | :--- | :--- |
 | **技能效率榜** | 基于本地 SQLite 真实结算记录列出各技能效率 Top 10（支持近期中位 XP / 单局峰值 / 每分钟 `XP/m` 排序、热身倾向、24h Mindblock 衰减标记与导出 CSV）。 |
-| **技能与基因** | 同步实时等级、转生、Overdrive 与 Warm-up；对任意歌单逐局模拟热身稳态推算转生/升级 ETA；集成 **智能转生顾问**、`Et` 90/110 拐点徽章、**准度瓶颈诊断**、一键 **`冲此技能`** 与基因 Climaxx (`λ`) 性价比顾问。 |
+| **技能与基因** | 同步实时等级、转生、Overdrive 与 Warm-up；对任意歌单逐局模拟热身稳态推算转生/升级 ETA；集成 **智能转生顾问**、`Et` 90/110 拐点徽章、**准度瓶颈诊断**、一键 **`冲此技能`**、**基因环只读切树模拟器** 与基因 Climaxx (`λ`) 性价比顾问。 |
 | **PP 冲榜推荐** | 汇总 `BP100 / BP200` 加权 PP 与准度；基于纯 NM 自校准模型 + 全库 `.osu` 物理建模 + `Focus` 防漂移歌长权重，输出 3 档 `PP Push`（激进/稳健/极稳）与 3 档 `Acc Push` 置信度榜单，支持联网名次估算与一键建单。 |
 
 ### 3. 监控与战报
 | 版块 | 核心能力 |
 | :--- | :--- |
-| **新图首测雷达** | 后台轻量巡检 `#maps` 新下载谱面，结合全库 `.osu` 物理血条模拟与安全星数智能推算首测安全倍速（告别盲推高倍速暴死）。 |
-| **离线收益战报** | 自动统计每次关闭应用至下次重开期间的累计时长、游玩局数、总 XP 与各技能进账明细，支持右上角轻提示 / 居中弹窗与历史回放。 |
+| **雷达与宝藏挖掘** | 后台轻量巡检 `#maps` 新下载谱面并计算安全首测倍速；新增 **「未打曲库宝藏挖掘」**，直接扫描 `64MB` 本地 `.osu` 物理缓存（LN/纵连/SV/和弦/平滑度 × 5 分钟黄金歌长倍率），按目标技能淘出高产未打粮图并一键生成 Top 10 摸底歌单。 |
+| **战报与演进趋势** | 内置纯 SVG **本轮/近 50 局单局 XP 波动柱图**（含 Pass/Fail 着色与末段效率变化 %）、**近 30 天日产 XP × PP/均准度双轨演进时间轴**（自动每日落盘并随 JSON 迁移包同步），以及离线挂机收益结算战报与回放。 |
+
+### 4. 系统与设置
+| 版块 | 核心能力 |
+| :--- | :--- |
+| **设置与悬浮窗** | 独立管理 **JUDGEMENTS**（实时/上局判定分布 + `MA:PA` 黄彩比）、**NOW PLAYING**（进度条 + 倒计时 + 安全 `PASS/FAIL` 角标）、**NEXT LEVEL**（队列热身稳态升级/转生倒计时）与可选 **THERMAL PACE**（热身段 + `Peak until` / `Fatigued from` 时钟预测）四张 HUD 悬浮卡；支持磁性吸附、双击标题栏折叠迷你胶囊、透明度/缩放、编排默认参数、`.osu` 缓存管理与 **全局配置/备份箱 JSON 一键导入导出**。 |
 
 ---
 
@@ -87,7 +92,7 @@
    - **单击胶囊** 或按快捷键 **`Ctrl + Shift + K`** 呼出/收起控制台（按 **`Esc`** 快速关闭）；
    - **按住拖拽** 可自由调整上下高度与左/右贴边位置，移开鼠标自动半缩进不挡视野；
    - 点击控制台右上角 **`? 帮助`** 可随时查阅内置完整交互指南。
-3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.5`（或 `4K · 2.5`）。
+3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.9`。
 
 <details>
 <summary><b>💡 写入的新歌单如何 100% 稳定加载？（冷启动歌单生效三步曲）</b></summary>
