@@ -1,6 +1,10 @@
-// SkillPilot 2.11.0 (7K Mania Exclusive · Live XP Multiplier & Range Projection + Speed Prestige Rate Gate + Anti-Pushing Peak)
+// SkillPilot 2.13.0 (7K Mania Exclusive · Scheme-B UI De-Clutter & Visual Hierarchy + Exact Live PP + Live XP Multiplier)
 // Upgrades:
-//  - Live XP Multiplier & Range Projection (Scheme A + B): official c3(upgrades, overdrive, prestige) inverse-normalization + Prestige epoch/anchor auto-calibration across Top10, Peak Planner, Skills ETA & NEXT LEVEL HUD
+//  - Scheme-B UI De-Clutter: single-line metric bars (folds banners into compact hover chips), de-pillified tabular skill cells, 8->7 col slimming, short-verb buttons & airy row spacing
+//  - Exact Live PP Calibration: eliminates fake HR/EZ SR distortion in live PP & back-solves exact rosu-pp Star Rating per (bid, rate, mods) from SQLite history
+//  - Full Hot-Overwrite Suite: extends one-click "热覆盖当前歌单 (2s ↻)" + live p{id} queue-binding indicator to Peak Planner, ShareCode Library/Backups, PP Push Top15 & Gem Finder Top10
+//  - Native Client Settings & Fast BP Index: reads real localStorage autopilotDelay / queuePlayOnce directly into Planner gapSec & uses SQLite score_best_pp index for faster BP200 builds
+//  - Live XP Multiplier & Range Projection (Scheme A + B) + Real-time Speed Upgrade Sync + Anti-Pushing Peak Engine
 //  - Speed Prestige Rate-Unlock Gate: aligns with official playManager Ak(upgrades, prestige) = upgrades + prestige (±0.05x/step, [0.50x, 1.50x]) across Planner, Gem Finder, New Maps, PP Push & PassCheck
 //  - Calibrated Anti-Pushing & Anti-Cold Peak Controller: tightens eqShare/heat slope, centers targetMin at ~50% Peak with symmetric driftCool guardrail & lookahead cap below 60% Pushing
 //  - RT (Right Thumb) Truth Correction: removes false "RT reduces Mindblock" logic/auto-injection (verified RT is purely 7K center-lane Layout), relying on true 24h c24 quota, diversity & immune co-farm padding
@@ -896,16 +900,59 @@ function normalizeMods(modsStr) {
 
 // Official oss!idle Speed rate-unlock formula from playManager-BCFneF_3.js:
 // Ak(upgrades, prestige) = upgrades + prestige; Vs = 0.05; minRate = max(0.50, 1 - steps*0.05); maxRate = min(1.50, 1 + steps*0.05)
-function spUnlockedRateBounds(data) {
+function spReadLiveStateSkillsMap(host = null) {
+	const out = new Map();
+	try {
+		const raw = (host?.state?.current?.() || globalThis.ossIdle?.state?.current?.())?.skills;
+		if (Array.isArray(raw)) {
+			for (const item of raw) {
+				const k = String(item?.skill || item?.name || "").toLowerCase();
+				if (k) out.set(k, item);
+			}
+		} else if (raw && typeof raw === "object") {
+			for (const [k, v] of Object.entries(raw)) {
+				if (v && typeof v === "object") out.set(String(k).toLowerCase(), v);
+			}
+		}
+	} catch { /* ignore */ }
+	return out;
+}
+
+function spUnlockedRateBounds(data, host = null) {
+	const liveStSp = spReadLiveStateSkillsMap(host).get("speed") || null;
 	const apiSp = data?.liveProfile?.skills?.speed;
 	const dbSp = data?.skillDetails?.speed;
+	const hasLive = Boolean(liveStSp && (typeof liveStSp.upgrades === "number" || typeof liveStSp.prestige === "number" || liveStSp.level > 0));
 	const hasApi = Boolean(apiSp && (apiSp.level > 0 || apiSp.prestige > 0 || apiSp.upgrades > 0));
 	const hasDb = Boolean(dbSp && (dbSp.level > 0 || dbSp.prestige > 0 || dbSp.upgrades > 0));
-	if (!hasApi && !hasDb) {
+	if (!hasLive && !hasApi && !hasDb) {
 		return { minRate: 0.50, maxRate: 1.50, steps: 10, upgrades: 0, prestige: 0, restricted: false, known: false };
 	}
-	const upgrades = hasApi && typeof apiSp.upgrades === "number" ? Number(apiSp.upgrades) : Number(dbSp?.upgrades ?? 0);
-	const prestige = hasApi && typeof apiSp.prestige === "number" ? Number(apiSp.prestige) : Number(dbSp?.prestige ?? 0);
+	let upgrades = 0;
+	let prestige = 0;
+	if (hasLive) {
+		prestige = Number(liveStSp.prestige ?? apiSp?.prestige ?? dbSp?.prestige ?? 0);
+		upgrades = Number(liveStSp.upgrades ?? apiSp?.upgrades ?? dbSp?.upgrades ?? 0);
+	} else if (hasApi && hasDb) {
+		const apiP = Number(apiSp.prestige ?? 0);
+		const dbP = Number(dbSp.prestige ?? 0);
+		if (dbP > apiP) {
+			prestige = dbP;
+			upgrades = Number(dbSp.upgrades ?? 0);
+		} else if (apiP > dbP) {
+			prestige = apiP;
+			upgrades = Number(apiSp.upgrades ?? 0);
+		} else {
+			prestige = apiP;
+			upgrades = Math.max(Number(apiSp.upgrades ?? 0), Number(dbSp.upgrades ?? 0));
+		}
+	} else if (hasApi) {
+		prestige = Number(apiSp.prestige ?? 0);
+		upgrades = Number(apiSp.upgrades ?? 0);
+	} else {
+		prestige = Number(dbSp?.prestige ?? 0);
+		upgrades = Number(dbSp?.upgrades ?? 0);
+	}
 	const steps = Math.max(0, Math.round(upgrades) + Math.round(prestige));
 	const minRate = Math.round(Math.max(0.50, 1 - steps * 0.05) * 100) / 100;
 	const maxRate = Math.round(Math.min(1.50, 1 + steps * 0.05) * 100) / 100;
@@ -2096,13 +2143,20 @@ async function loadNativePlaylists(characterId, ruleset, host, recentBids = []) 
 			return (b.createdAt || 0) - (a.createdAt || 0) || b.id - a.id;
 		});
 
-	// Detect currently active playlist from host state or recent play sequence
+	// Detect currently active playlist from live dock queue (groupKey "p{id}") first, then host state or recent play sequence
 	let activeId = null;
+	let activeSource = "fallback";
 	try {
+		const liveQ = readLiveQueueReadOnly(ruleset);
 		const st = host?.state?.current?.();
-		const directId = Number(st?.queue?.playlistId ?? st?.playlistId ?? st?.playlist?.id ?? 0);
-		if (directId && playlists.some((p) => p.id === directId)) {
-			activeId = directId;
+		const liveQId = Number(liveQ?.playlistId || 0);
+		const stateId = Number(st?.queue?.playlistId ?? st?.playlistId ?? st?.playlist?.id ?? 0);
+		if (liveQId && playlists.some((p) => p.id === liveQId)) {
+			activeId = liveQId;
+			activeSource = "live-queue";
+		} else if (stateId && playlists.some((p) => p.id === stateId)) {
+			activeId = stateId;
+			activeSource = "state";
 		} else {
 			const playBid = Number(st?.play?.beatmapId || 0);
 			const probeBids = playBid ? [playBid, ...recentBids] : recentBids;
@@ -2119,6 +2173,7 @@ async function loadNativePlaylists(characterId, ruleset, host, recentBids = []) 
 					if (scVal > bestScore) {
 						bestScore = scVal;
 						activeId = pl.id;
+						activeSource = "recent";
 					}
 				}
 			}
@@ -2127,7 +2182,7 @@ async function loadNativePlaylists(characterId, ruleset, host, recentBids = []) 
 		// fallback below
 	}
 	if (activeId == null && playlists.length) activeId = playlists[0].id;
-	return { playlists, activeId };
+	return { playlists, activeId, activeSource };
 }
 
 async function overwritePlaylistById({ playlistId, entries, characterId, ruleset, backupReason }) {
@@ -4011,7 +4066,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		: 0;
 	const maxSafeSr = safeSr;
 
-	const { playlists: nativePlaylists, activeId: activePlaylistId } = await loadNativePlaylists(
+	const { playlists: nativePlaylists, activeId: activePlaylistId, activeSource: activePlaylistSource } = await loadNativePlaylists(
 		characterId, "mania7k", host, recentBids,
 	);
 
@@ -4030,6 +4085,24 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 				skillDetails[sk] = { ...skillDetails[sk], ...ls };
 			}
 			if (ls.level > 0 || ls.prestige > 0) charSkills[sk] = ls.level + (ls.prestige || 0) * 10;
+		}
+	}
+	// Overlay live reactive host.state.current().skills LAST (handles both Array & Object shapes) so freshly bought upgrades/prestiges take effect immediately!
+	const liveStMap = spReadLiveStateSkillsMap(host);
+	if (liveStMap.size > 0) {
+		for (const sk of skills) {
+			const ss = liveStMap.get(sk);
+			if (!ss) continue;
+			const prev = skillDetails[sk] || { skill: sk, level: 0, xp: 0, lifetimeXp: 0, prestige: 0, upgrades: 0, overdrive: 0 };
+			const next = { ...prev };
+			if (typeof ss.level === "number") next.level = ss.level;
+			if (typeof ss.xp === "number") next.xp = ss.xp;
+			if (typeof ss.lifetimeXp === "number") next.lifetimeXp = ss.lifetimeXp;
+			if (typeof ss.prestige === "number") next.prestige = ss.prestige;
+			if (typeof ss.upgrades === "number") next.upgrades = ss.upgrades;
+			if (typeof ss.overdrive === "number") next.overdrive = ss.overdrive;
+			skillDetails[sk] = next;
+			if (next.level > 0 || next.prestige > 0) charSkills[sk] = next.level + (next.prestige || 0) * 10;
 		}
 	}
 	if (!characterId && liveProfile?.characterId > 0) characterId = liveProfile.characterId;
@@ -4294,8 +4367,22 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		});
 	}
 
-	// Build BP100 / BP200 & Self-Calibrated Mania PP Model from allScoreRows (same ruleset, passed plays)
-	const ppData = buildBpAndPpModel(allScoreRows, ruleset, targetKeys);
+	// Fast-path BP200 query via native SQLite score_best_pp index (falls back seamlessly to allScoreRows if unavailable)
+	let bestPpRows = null;
+	try {
+		const bpRes = await selectSql(
+			`SELECT s.id, s.beatmapId, s.rate, s.mods, s.grade, s.accuracy, s.MISS, s.pp, s.playedAt
+			 FROM score_best_pp b
+			 INNER JOIN score s ON s.id = b.scoreId
+			 ${characterId ? "WHERE b.characterId = ?" : ""}
+			 ORDER BY s.pp DESC`,
+			params,
+		);
+		if (bpRes && bpRes.length > 0) bestPpRows = bpRes;
+	} catch { /* fallback to allScoreRows */ }
+
+	// Build BP100 / BP200 & Self-Calibrated Mania PP Model (uses score_best_pp fast-path + exact rosu-pp SR back-solver)
+	const ppData = buildBpAndPpModel(allScoreRows, ruleset, targetKeys, bestPpRows);
 
 	// Calibrate physical ceilings from cached .osu charts for PP Push & New Maps Radar
 	const empCaps = calibratePhysicalCaps({ comboPassStats });
@@ -4425,6 +4512,8 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		newMaps: [...newlyDetectedMaps],
 		nativePlaylists,
 		activePlaylistId,
+		activePlaylistSource,
+		clientSettings: spReadClientGameSettings("mania7k"),
 		passStats: { comboPassStats, mapRateHistory, maxSafeSr, safeSr, limitSr, featureSamples, charSkills, empCaps },
 		ppData,
 		skillDetails,
@@ -4451,14 +4540,37 @@ function calcManiaBasePp(sr, rate, acc01, objects) {
 	return 8.0 * Math.pow(Math.max(effSr - 0.15, 0.05), 2.2) * accFactor * lenMul;
 }
 
-function buildBpAndPpModel(allScoreRows, ruleset, targetKeys) {
+function spReadClientGameSettings(ruleset = "mania7k") {
+	const readKey = (name, fallback) => {
+		const keys = ruleset && ruleset !== "mania4k" ? [`${name}:${ruleset}`, name] : [name];
+		for (const k of keys) {
+			try {
+				const raw = localStorage.getItem(k);
+				if (raw !== null) return JSON.parse(raw);
+			} catch { /* ignore */ }
+		}
+		return fallback;
+	};
+	const rawDelay = Number(readKey("autopilotDelay", 3));
+	const autopilotDelay = Number.isFinite(rawDelay) && rawDelay >= 0 && rawDelay <= 60 ? rawDelay : 3;
+	const queuePlayOnce = readKey("queuePlayOnce", false) === true;
+	const rate = Number(readKey("rate", 1)) || 1;
+	const rawMods = readKey("mods", []);
+	const mods = Array.isArray(rawMods) ? normalizeMods(rawMods.join(","), false) : normalizeMods(String(rawMods || ""), false);
+	return { autopilotDelay, queuePlayOnce, rate, mods };
+}
+
+function buildBpAndPpModel(allScoreRows, ruleset, targetKeys, bestPpRows = null) {
 	const bestByBid = new Map();
 	const bestComboByBid = new Map();
+	const exactSrByCombo = new Map(); // "bid|rate|mods" -> exact rosu-pp back-solved Star Rating!
 	const kNmArr = [];
 	const kHrArr = [];
 	const kEzArr = [];
 
-	for (const r of allScoreRows || []) {
+	// Fast-path: seed PB map directly from native SQLite score_best_pp index when available
+	const bpSource = (Array.isArray(bestPpRows) && bestPpRows.length > 0) ? bestPpRows : (allScoreRows || []);
+	for (const r of bpSource) {
 		const bid = Number(r.beatmapId);
 		const grade = String(r.grade || "").toUpperCase();
 		if (grade === "F" || grade === "FAIL") continue;
@@ -4493,11 +4605,38 @@ function buildBpAndPpModel(allScoreRows, ruleset, targetKeys) {
 				playedAt,
 			});
 		}
-
-		// Record best play per map for same-map rate/acc anchoring
 		const prevC = bestComboByBid.get(bid);
 		if (!prevC || (pp > prevC.pp)) {
 			bestComboByBid.set(bid, { bid, rate, mods, acc01, pp });
+		}
+	}
+
+	// Back-solve exact rosu-pp Star Rating per (bid, rate, mods) & calibrate NM/HR/EZ ratios from passed scores
+	for (const r of allScoreRows || []) {
+		const bid = Number(r.beatmapId);
+		const grade = String(r.grade || "").toUpperCase();
+		if (grade === "F" || grade === "FAIL") continue;
+		const pp = Number(r.pp || 0);
+		if (!(pp >= 10)) continue;
+		const meta = metaCache.get(bid);
+		if (meta?.keys && meta.keys !== targetKeys) continue;
+
+		const rate = Math.round(Number(r.rate || 1) * 100) / 100;
+		const mods = normalizeMods(r.mods || "", false);
+		const acc01 = Number(r.accuracy || 0);
+		if (acc01 > 0.815) {
+			const mul = 8 * (mods.includes("NF") ? 0.75 : 1) * (mods.includes("EZ") ? 0.5 : 1);
+			const chart = chartCache.get(bid);
+			const notes = Number(chart?.totalObjs || meta?.objects || 1500);
+			const lenMul = 1 + 0.1 * Math.min(1, Math.max(1, notes) / 1500);
+			const denom = mul * Math.max(0.01, 5 * acc01 - 4) * lenMul;
+			const ratio = pp / denom;
+			if (ratio > 0.01 && Number.isFinite(ratio)) {
+				const solvedSr = Math.pow(ratio, 1 / 2.2) + 0.15;
+				if (solvedSr > 0.3 && solvedSr < 25) {
+					exactSrByCombo.set(`${bid}|${rate}|${mods}`, solvedSr);
+				}
+			}
 		}
 
 		// Calibrate NM/HR/EZ multipliers against player's real rosu-pp outputs
@@ -4547,6 +4686,8 @@ function buildBpAndPpModel(allScoreRows, ruleset, targetKeys) {
 		bpList,
 		bestByBid,
 		bestComboByBid,
+		exactSrByCombo,
+		usedBestPpIndex: Boolean(Array.isArray(bestPpRows) && bestPpRows.length > 0),
 		wpp100: s100.wpp,
 		wpp200: s200.wpp,
 		bonusPp,
@@ -5400,7 +5541,11 @@ function readLiveQueueReadOnly(ruleset) {
 				effSec: Math.max(15, origSec / rate),
 			};
 		});
-		return { entries, delaySec, once, loopMode: once ? "ONCE" : String(queue.mode || "LOOP") };
+		const groupKey = typeof queue.groupKey === "string" ? queue.groupKey : "";
+		const gm = groupKey.match(/^p(\d+)$/);
+		const playlistId = gm ? Number(gm[1]) : null;
+		const label = typeof queue.label === "string" ? queue.label : "";
+		return { entries, delaySec, once, loopMode: once ? "ONCE" : String(queue.mode || "LOOP"), groupKey, playlistId, label };
 	} catch {
 		return null;
 	}
@@ -7298,9 +7443,9 @@ textarea.code-box {
 }
 .badge-new { background: var(--mint-soft); color: #6ee7b7; border-color: rgb(45 212 160 / 38%); }
 .pill {
-	display: inline-flex; align-items: center; gap: 5px;
-	padding: 2px 7px; border-radius: 5px; font-size: 11px; font-weight: 600;
-	background: var(--bg-elev); border: 1px solid var(--line-strong); color: var(--fg-2);
+	display: inline-flex; align-items: center; gap: 4px;
+	padding: 1.5px 6.5px; border-radius: 5px; font-size: 11px; font-weight: 600;
+	background: rgb(25 25 36 / 75%); border: 1px solid rgb(255 255 255 / 9.5%); color: var(--fg-2);
 	white-space: nowrap; font-variant-numeric: tabular-nums;
 }
 .pill-xp { color: var(--gold); border-color: rgb(245 184 65 / 32%); background: var(--gold-soft); }
@@ -7319,14 +7464,16 @@ textarea.code-box {
 .sdot-fluke { background: var(--warn); }
 .sdot-fail { background: var(--danger); }
 
-/* Horizontal Metric Strip (replaces bloated multi-card grid) */
+/* Horizontal Metric Strip (strictly single-line, zero multi-banner wrapping) */
 .metric-bar {
-	display: flex; align-items: center; gap: 0; row-gap: 4px; flex-wrap: wrap;
-	padding: 6px 16px; background: #101017; border-bottom: 1px solid var(--line);
+	display: flex; align-items: center; gap: 0; flex-wrap: nowrap;
+	overflow-x: auto; scrollbar-width: none;
+	padding: 7px 16px; background: #101017; border-bottom: 1px solid var(--line);
 }
+.metric-bar::-webkit-scrollbar { display: none; }
 .metric-item {
-	display: flex; align-items: baseline; gap: 6px;
-	padding: 3px 14px 3px 0; margin-right: 14px;
+	display: flex; align-items: baseline; gap: 6px; flex-shrink: 0;
+	padding: 2px 13px 2px 0; margin-right: 13px;
 	border-right: 1px solid var(--line);
 }
 .metric-item:last-of-type { border-right: none; }
@@ -7335,6 +7482,28 @@ textarea.code-box {
 .metric-v.v-gold { color: var(--gold); }
 .metric-v.v-mint { color: var(--mint); }
 .metric-v.v-rose { color: #ff7aa8; }
+.hint-chip {
+	display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+	padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+	background: rgb(245 184 65 / 11%); border: 1px solid rgb(245 184 65 / 28%); color: #fcd34d;
+	cursor: help; white-space: nowrap;
+}
+.hint-chip.is-ok {
+	background: rgb(45 212 160 / 10%); border-color: rgb(45 212 160 / 26%); color: #6ee7b7;
+}
+.stat-plain {
+	font-size: 11.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.stat-mult {
+	font-size: 11.5px; font-weight: 700; color: var(--gold); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.heat-txt {
+	font-size: 11px; font-weight: 500; color: var(--fg-2); white-space: nowrap;
+}
+.reason-cell {
+	max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums;
+}
 
 /* Control Surface & Skill Matrix */
 .ctrl-bar {
@@ -7395,13 +7564,13 @@ textarea.code-box {
 table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
 th {
 	position: sticky; top: 0; z-index: 2;
-	background: rgb(13 13 18 / 95%); backdrop-filter: blur(6px);
-	color: var(--fg-3); font-size: 11px; font-weight: 700;
-	text-align: left; padding: 9px 8px 7px;
+	background: rgb(13 13 18 / 96%); backdrop-filter: blur(6px);
+	color: var(--fg-3); font-size: 11px; font-weight: 700; letter-spacing: 0.01em;
+	text-align: left; padding: 10px 10px 8px;
 	border-bottom: 1px solid var(--line-strong); white-space: nowrap;
 }
 td {
-	padding: 7px 8px; border-bottom: 1px solid rgb(255 255 255 / 4.5%); vertical-align: middle;
+	padding: 8.5px 10px; border-bottom: 1px solid rgb(255 255 255 / 4.2%); vertical-align: middle;
 }
 tbody tr:hover td { background: rgb(255 255 255 / 3.2%); }
 tbody tr.row-live td { background: rgb(255 64 137 / 8%); }
@@ -7411,12 +7580,12 @@ tbody tr.row-live td { background: rgb(255 64 137 / 8%); }
 .rank-1 { color: var(--gold); }
 .rank-2 { color: #e2e8f0; }
 .rank-3 { color: #fdba74; }
-.map-name { font-weight: 600; color: var(--fg-1); max-width: 310px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.map-ver { font-size: 11px; color: var(--fg-3); max-width: 310px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.xp-main { font-weight: 700; color: var(--gold); font-variant-numeric: tabular-nums; }
-.pp-main { font-weight: 700; color: #ff7aa8; font-variant-numeric: tabular-nums; }
-.mint-main { font-weight: 700; color: var(--mint); font-variant-numeric: tabular-nums; }
-.xp-sub { font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
+.map-name { font-size: 12.5px; font-weight: 650; line-height: 1.35; color: var(--fg-1); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-ver { margin-top: 2px; font-size: 11px; color: rgb(156 159 184 / 78%); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.xp-main { font-size: 13px; font-weight: 750; color: var(--gold); font-variant-numeric: tabular-nums; }
+.pp-main { font-size: 13px; font-weight: 750; color: #ff7aa8; font-variant-numeric: tabular-nums; }
+.mint-main { font-size: 13px; font-weight: 750; color: var(--mint); font-variant-numeric: tabular-nums; }
+.xp-sub { font-size: 11px; color: rgb(156 159 184 / 80%); font-variant-numeric: tabular-nums; }
 
 .tag-mb { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
 .mb-immune { background: var(--cyan-soft); color: #93c5fd; border: 1px solid rgb(79 159 216 / 38%); }
@@ -7968,6 +8137,7 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 
 	const rateBounds = React.useMemo(() => spUnlockedRateBounds(data), [data]);
 
+	const nativeGapSec = Math.max(2, Math.round(Number(data?.clientSettings?.autopilotDelay ?? 3) + 2));
 	const plan = React.useMemo(
 		() => buildOptimalSchedule(data, {
 			targetSkills: targets,
@@ -7977,8 +8147,9 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 			maxPerMapNonImmune: maxNonImm,
 			maxPerMapImmune: maxImm,
 			useMedian: true,
+			gapSec: nativeGapSec,
 		}),
-		[data, targets, hours, keepPeak, minMaps, maxNonImm, maxImm],
+		[data, targets, hours, keepPeak, minMaps, maxNonImm, maxImm, nativeGapSec],
 	);
 
 	const doSave = async () => {
@@ -8002,6 +8173,43 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 				title: `已新建歌单「${res.name}」· 重启游戏生效`,
 				body: `已写入 ${res.count} 条排布（共 ${plan.totalRuns || res.count} 局，完整包含倍速 / Mods / 单曲重复次数并强制落盘 IndexedDB）。重启一次 oss!idle 后在 By Playlist 点开即可挂机。`,
 				backupCode: "",
+			});
+			onPlaylistsChanged?.();
+		} catch (e) {
+			setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+		} finally {
+			setSaving(false);
+		}
+	};
+
+	const activePl = React.useMemo(() => {
+		const list = data?.nativePlaylists || [];
+		if (!list.length) return null;
+		return list.find((p) => p.id === data?.activePlaylistId) || list[0] || null;
+	}, [data?.nativePlaylists, data?.activePlaylistId]);
+
+	const doOverwriteActive = async () => {
+		if (!plan.entries.length || !activePl) return;
+		setSaving(true);
+		setNote(null);
+		try {
+			const res = await overwritePlaylistById({
+				playlistId: activePl.id,
+				entries: plan.entries,
+				characterId: data.characterId,
+				ruleset: data.ruleset,
+				backupReason: `Peak ${hours}h 编排覆盖前自动备份`,
+			});
+			const bCode = res.backupRec?.code || "";
+			if (bCode) { setLastBackupCode(bCode); setCopied(false); }
+			setNote({
+				ok: true,
+				text: `已覆盖当前歌单「${res.name}」（#${res.id} · ${res.count} 条 / ${plan.totalRuns || res.count} 局，原单已自动备份）。若正以 By Playlist 模式挂机，约 2 秒后点击游戏底部播放条弹出的官方 ↻ 图标即可热刷新整条队列（无需重启）！`,
+			});
+			onNotifyAction?.({
+				title: `已覆盖当前歌单「${res.name}」· 2秒热刷新队列`,
+				body: `已原位写入 ${res.count} 条排布（共 ${plan.totalRuns || res.count} 局，含倍速 / Mods / 重复次数并落盘），原歌单已存入历史备份箱。若当前正以 By Playlist 模式挂机，约 2 秒后点击游戏底部播放条自动出现的官方 ↻ (Playlist changed: refresh the queue) 按钮即可一键热替换整条实时队列，无需重启、无需手动 Add to Queue！`,
+				backupCode: bCode,
 			});
 			onPlaylistsChanged?.();
 		} catch (e) {
@@ -8040,6 +8248,24 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 		.slice(0, 3)
 		.map(([sk, v]) => [sk, Number(v), false]);
 	const topSkillGains = [...primaryGains, ...helperGains];
+	const shownSkillGains = topSkillGains.slice(0, 4);
+	const foldedSkillGains = topSkillGains.slice(4);
+	const mechNotes = [];
+	if (rateBounds.restricted) {
+		mechNotes.push(`倍速门禁 ${rateBounds.minRate.toFixed(2)}x–${rateBounds.maxRate.toFixed(2)}x (P${rateBounds.prestige}+U${rateBounds.upgrades})${plan.rateLockedSkipped > 0 ? `，已避开 ${plan.rateLockedSkipped} 图` : ""}`);
+	}
+	if (targets.includes("focus")) {
+		mechNotes.push(`Focus 优选 >${fmtTime(plan.focusHoldSec || 110)} 长曲${plan.focusShortFiltered > 0 ? ` (剔除 ${plan.focusShortFiltered} 短图)` : ""}`);
+	}
+	if (targets.includes("accuracy")) {
+		mechNotes.push("Acc 锁定 Peak 腹地守护 99.5% 阈值 + HR×1.1");
+	}
+	if (plan.c24TrimmedMaps > 0) {
+		mechNotes.push(`已按近24h扣减 ${plan.c24TrimmedMaps} 图衰减配额`);
+	}
+	if (plan.paddedImmuneSec > 0) {
+		mechNotes.push(`已补齐免疫副产图 ${fmtTime(plan.paddedImmuneSec)}`);
+	}
 
 	return h(
 		"div",
@@ -8199,11 +8425,21 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 							value: plName,
 							onMouseDown: grabFocus,
 							onChange: (e) => setPlName(e.target.value),
-							placeholder: "输入新歌单名称（自动防重名）",
+							placeholder: "新歌单名称（自动防重名）",
 							style: { flex: 1, minWidth: "145px" },
 						}),
-						h("button", { className: "btn btn-green", disabled: saving || !plan.entries.length, onClick: doSave }, saving ? "落盘中..." : "写入新歌单 (重启生效)"),
-						h("button", { className: "btn", disabled: saving || !plan.entries.length, onClick: doCopyPlanCode }, "复制分享码"),
+						h("button", { className: "btn btn-green", disabled: saving || !plan.entries.length, onClick: doSave, title: "写入不重名新歌单并持久化落盘，重启一次游戏后在 By Playlist 加载" }, saving ? "写入中..." : "新建歌单"),
+						h(
+							"button",
+							{
+								className: "btn btn-primary",
+								disabled: saving || !plan.entries.length || !activePl,
+								onClick: doOverwriteActive,
+								title: activePl ? `原位覆盖当前歌单「${activePl.name}」(#${activePl.id})，自动备份原单；By Playlist 挂机中 2 秒后点底部播放条 ↻ 即可热刷新队列` : "当前未检测到可覆盖的本地已保存歌单",
+							},
+							saving ? "写入中..." : (data?.activePlaylistSource === "live-queue" ? "🟢 热覆盖" : "热覆盖"),
+						),
+						h("button", { className: "btn", disabled: saving || !plan.entries.length, onClick: doCopyPlanCode, title: "复制当前编排的 SPPL1 Base64 分享码" }, "分享码"),
 					),
 				),
 			),
@@ -8230,7 +8466,7 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 				h("span", { className: "metric-k" }, "热身波动"),
 				h("span", { className: `metric-v ${(plan.minBar ?? 0.5) < 0.40 || (plan.maxBar ?? 0.5) > 0.60 ? "v-rose" : "v-mint"}` }, `${Math.round((plan.minBar ?? 0.5) * 100)}%–${Math.round((plan.maxBar ?? 0.5) * 100)}%`),
 			),
-			topSkillGains.map(([sk, v, isPrimary]) => {
+			shownSkillGains.map(([sk, v, isPrimary]) => {
 				const skMult = data?.xpMultState?.bySkill?.[sk]?.curMult;
 				return h(
 					"div",
@@ -8239,24 +8475,30 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 					h("span", { className: `metric-v ${isPrimary ? "v-gold" : ""}` }, `+${fmtXP(v)}`),
 				);
 			}),
+			foldedSkillGains.length > 0 &&
+				h(
+					"div",
+					{
+						className: "metric-item",
+						title: foldedSkillGains.map(([sk, v]) => `${SKILL_LABELS[sk] || sk}: +${fmtXP(v)}`).join(" · "),
+					},
+					h("span", { className: "metric-k" }, `其余+${foldedSkillGains.length}项`),
+					h("span", { className: "metric-v" }, `+${fmtXP(foldedSkillGains.reduce((s, [, v]) => s + v, 0))}`),
+				),
 			h("span", { className: "spacer" }),
+			mechNotes.length > 0 &&
+				h(
+					"span",
+					{ className: "hint-chip", style: { marginRight: "8px" }, title: mechNotes.join("\n") },
+					rateBounds.restricted ? `门禁 ${rateBounds.minRate.toFixed(2)}–${rateBounds.maxRate.toFixed(2)}x` : `防衰减保护 (${mechNotes.length})`,
+					" ⓘ",
+				),
 			h(
 				"button",
 				{ className: "btn btn-xs", onClick: () => setDeckOpen((v) => !v) },
 				deckOpen ? "收起参数" : "展开参数",
 			),
 		),
-		((targets.includes("accuracy") || targets.includes("focus")) || plan.paddedImmuneSec > 0 || plan.c24TrimmedMaps > 0 || rateBounds.restricted) &&
-			h(
-				"div",
-				{ className: "mech-hint-strip" },
-				h("span", { className: "sdot sdot-mb" }),
-				rateBounds.restricted && h("span", { style: { color: "#fde047" } }, `Speed 转生倍速门禁：当前仅解锁 ${rateBounds.minRate.toFixed(2)}x–${rateBounds.maxRate.toFixed(2)}x (P${rateBounds.prestige}+U${rateBounds.upgrades})${plan.rateLockedSkipped > 0 ? `，已自动避开 ${plan.rateLockedSkipped} 首超限谱面` : ""} · `),
-				targets.includes("focus") && h("span", null, `Focus 专项：仅在曲长 >${fmtTime(plan.focusHoldSec || 110)} 后产生偏移收益，已自动优选长曲稳态区${plan.focusShortFiltered > 0 ? `（剔除 ${plan.focusShortFiltered} 首过短临崖图）` : ""}`),
-				targets.includes("accuracy") && h("span", null, `${targets.includes("focus") ? " · " : ""}Acc 专项：锁定高腹地 Peak (100% 发挥) 守护 99.5% 阈值并保留高准 HR×1.1 加成`),
-				plan.c24TrimmedMaps > 0 && h("span", { style: { color: "var(--gold)" } }, ` · 已按近24h游玩扣减 ${plan.c24TrimmedMaps} 张衰减配额`),
-				plan.paddedImmuneSec > 0 && h("span", { style: { color: "var(--mint)" } }, ` · 已用免疫副产图补齐 ${fmtTime(plan.paddedImmuneSec)}（防止歌单过短循环死刷归零）`),
-			),
 		note &&
 			h(
 				"div",
@@ -8396,25 +8638,47 @@ function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) 
 	const safeLine = data?.passStats?.safeSr || 0;
 	const modeledCnt = list.filter((x) => x.physModeled).length;
 
-	const writeScoutPlaylist = async () => {
+	const activePl = React.useMemo(() => {
+		const list = data?.nativePlaylists || [];
+		if (!list.length) return null;
+		return list.find((p) => p.id === data?.activePlaylistId) || list[0] || null;
+	}, [data?.nativePlaylists, data?.activePlaylistId]);
+
+	const writeScoutPlaylist = async (overwriteActive = false) => {
 		const top = gemsRes.items.slice(0, 10);
 		if (!top.length || savingScout) return;
+		if (overwriteActive && !activePl) return;
 		setSavingScout(true);
 		try {
 			const skTag = gemSkill === "all" ? "全技能" : (SKILL_SHORT[gemSkill]?.[0] || gemSkill);
 			const entries = top.map((g) => ({ bid: g.bid, rate: g.idealRate, mods: "", repeat: 1 }));
-			const res = await saveNativePlaylist({
-				name: `[SkillPilot] 未打宝藏摸底 (${skTag})`,
-				entries,
-				characterId: data.characterId,
-				ruleset: "mania7k",
-				overwrite: false,
-			});
-			onNotifyAction?.({
-				title: `已生成宝藏摸底歌单「${res.name}」· 重启游戏生效`,
-				body: `已从本地未打曲库中精选 ${res.count} 首高潜力谱面（每首 1 局安全倍速摸底，已落盘 IndexedDB）。重启一次 oss!idle 后在 By Playlist 点开即可首测并录入真实 XP 榜单！`,
-				backupCode: "",
-			});
+			if (overwriteActive) {
+				const res = await overwritePlaylistById({
+					playlistId: activePl.id,
+					entries,
+					characterId: data.characterId,
+					ruleset: "mania7k",
+					backupReason: `未打宝藏 Top10 (${skTag}) 覆盖前自动备份`,
+				});
+				onNotifyAction?.({
+					title: `已热覆盖当前歌单「${res.name}」· 2秒热刷新队列`,
+					body: `已将 ${res.count} 首高潜力未打宝藏谱原位覆盖到当前歌单并自动备份原单。By Playlist 挂机中约 2 秒后点底部播放条官方 ↻ 按钮即可热刷新队列！`,
+					backupCode: res.backupRec?.code || "",
+				});
+			} else {
+				const res = await saveNativePlaylist({
+					name: `[SkillPilot] 未打宝藏摸底 (${skTag})`,
+					entries,
+					characterId: data.characterId,
+					ruleset: "mania7k",
+					overwrite: false,
+				});
+				onNotifyAction?.({
+					title: `已生成宝藏摸底歌单「${res.name}」· 重启游戏生效`,
+					body: `已从本地未打曲库中精选 ${res.count} 首高潜力谱面（每首 1 局安全倍速摸底，已落盘 IndexedDB）。重启一次 oss!idle 后在 By Playlist 点开即可首测并录入真实 XP 榜单！`,
+					backupCode: "",
+				});
+			}
 			onPlaylistsChanged?.();
 		} catch (e) {
 			onNotifyAction?.({
@@ -8450,12 +8714,24 @@ function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) 
 				h(
 					"button",
 					{
-						className: "btn btn-xs btn-primary",
+						className: "btn btn-xs btn-green",
 						disabled: savingScout || !gemsRes.items.length,
-						onClick: writeScoutPlaylist,
-						title: "将当前筛选出的前 10 首高潜力未打谱面写成每首 1 局的安全首测摸底歌单",
+						onClick: () => writeScoutPlaylist(false),
+						title: "将当前筛选出的前 10 首高潜力未打谱面写成新摸底歌单",
 					},
-					savingScout ? "写入中..." : "一键生成 Top 10 摸底歌单",
+					savingScout ? "写入中..." : "新建 Top10",
+				),
+			subView === "gems" && activePl &&
+				h(
+					"button",
+					{
+						className: "btn btn-xs btn-primary",
+						style: { marginLeft: "6px" },
+						disabled: savingScout || !gemsRes.items.length,
+						onClick: () => writeScoutPlaylist(true),
+						title: `用 Top 10 宝藏谱热覆盖当前歌单「${activePl.name}」(#${activePl.id})，自动先备份原单`,
+					},
+					savingScout ? "写入中..." : "热覆盖",
 				),
 		),
 		subView === "gems" &&
@@ -9222,11 +9498,11 @@ function PassCheckTab({ data, chartVersion }) {
 		h(
 			"div",
 			{ className: "metric-bar" },
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "稳过 (≥88%)"), h("span", { className: "metric-v v-mint" }, `${evalRes.counts.pass} 首`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "偏危 (65–87%)"), h("span", { className: "metric-v", style: { color: "#fde047" } }, `${evalRes.counts.risk} 首`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "偶发混过 (35–64%)"), h("span", { className: "metric-v", style: { color: "#fdba74" } }, `${evalRes.counts.fluke} 首`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "高危易炸 (<35%)"), h("span", { className: "metric-v", style: { color: "#fca5a5" } }, `${evalRes.counts.fail} 首`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "整单稳过率"), h("span", { className: "metric-v" }, knownTotal ? `${overallPassPct}%` : "-")),
+			h("div", { className: "metric-item", title: "预估通关概率 ≥88%" }, h("span", { className: "metric-k" }, "稳过"), h("span", { className: "metric-v v-mint" }, `${evalRes.counts.pass}`)),
+			h("div", { className: "metric-item", title: "预估通关概率 65%–87%" }, h("span", { className: "metric-k" }, "偏危"), h("span", { className: "metric-v", style: { color: "#fde047" } }, `${evalRes.counts.risk}`)),
+			h("div", { className: "metric-item", title: "偶发混过概率 35%–64%" }, h("span", { className: "metric-k" }, "混过"), h("span", { className: "metric-v", style: { color: "#fdba74" } }, `${evalRes.counts.fluke}`)),
+			h("div", { className: "metric-item", title: "高危易炸概率 <35%" }, h("span", { className: "metric-k" }, "高危"), h("span", { className: "metric-v", style: { color: "#fca5a5" } }, `${evalRes.counts.fail}`)),
+			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "整单稳过"), h("span", { className: "metric-v" }, knownTotal ? `${overallPassPct}%` : "-")),
 			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "预计均准"), h("span", { className: "metric-v v-gold" }, evalRes.avgPredAcc != null ? `${evalRes.avgPredAcc.toFixed(2)}%` : "-")),
 			plThermalTrace &&
 				h(
@@ -9312,23 +9588,23 @@ function PassCheckTab({ data, chartVersion }) {
 										h("td", { className: "ctr rank" }, r.idx),
 										h(
 											"td",
-											null,
-											h("div", { className: "map-name", title: r.title }, r.isLive && h("span", { className: "badge", style: { marginRight: "6px" } }, "当前进行"), r.title),
-											h("div", { className: "map-ver" }, `${r.version || `ID:${r.bid}`}${r.chartSummary ? ` · ${r.chartSummary}` : r.effSr > 0 ? ` · 等效★${r.effSr.toFixed(2)}` : ""}`),
+											{ title: r.chartSummary || undefined },
+											h("div", { className: "map-name" }, r.isLive && h("span", { className: "badge", style: { marginRight: "6px" } }, "进行中"), r.title),
+											h("div", { className: "map-ver" }, `${r.version || `ID:${r.bid}`}${r.effSr > 0 ? ` · ★${r.effSr.toFixed(2)}` : ""}${r.hasChart ? " · 已建模" : ""}`),
 										),
 										h("td", { className: "ctr" }, h("span", { className: "pill" }, `${r.rate.toFixed(2)}x ${r.mods}`)),
 										h("td", { className: "ctr xp-sub" }, `×${r.repeat}`),
-										h("td", { className: "ctr" }, h("span", { className: `pill ${pillCls}` }, dotCls && h("span", { className: `sdot ${dotCls}` }), `${r.verdict}${r.passRatePct != null ? ` · ${r.passRatePct}%` : ""}`)),
+										h("td", { className: "ctr" }, h("span", { className: `pill ${pillCls}` }, dotCls && h("span", { className: `sdot ${dotCls}` }), r.verdict)),
 										h(
 											"td",
 											{ className: "num" },
 											r.predAcc != null
-												? h("span", null, h("span", { className: "xp-main" }, `${r.predAcc.toFixed(1)}%`), h("span", { className: "xp-sub" }, ` ±${(r.accStd || 1).toFixed(1)}% ${r.predGrade}`))
+												? h("span", null, h("span", { className: "xp-main" }, `${r.predAcc.toFixed(1)}%`), h("span", { className: "xp-sub" }, ` ${r.predGrade}`))
 												: h("span", { className: "xp-sub" }, "-"),
 										),
 										h(
 											"td",
-											{ className: "num" },
+											{ className: "num", title: r.minHp != null ? `物理血条模拟最低血量 ${r.minHp}%` : undefined },
 											h("div", { className: r.passRatePct >= 88 ? "mint-main" : r.passRatePct >= 65 ? "xp-main" : "pp-main" }, r.passRatePct != null ? `${r.passRatePct}%` : "-"),
 											r.passRatePct != null &&
 												h(
@@ -9342,9 +9618,8 @@ function PassCheckTab({ data, chartVersion }) {
 														},
 													}),
 												),
-											r.minHp != null && h("div", { className: "xp-sub", style: { marginTop: "2px" } }, `最低血 ${r.minHp}%`),
 										),
-										h("td", { className: "xp-sub" }, r.reason),
+										h("td", { className: "reason-cell", title: r.reason }, r.reason),
 									);
 								}),
 							),
@@ -9365,7 +9640,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h("span", { className: "brand-pip" }),
 				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.11.0"),
+				h("span", { className: "badge badge-new" }, "v2.13.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -9518,9 +9793,16 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 		}
 	};
 
-	const doSavePushPlaylist = async () => {
+	const activePl = React.useMemo(() => {
+		const list = data?.nativePlaylists || [];
+		if (!list.length) return null;
+		return list.find((p) => p.id === data?.activePlaylistId) || list[0] || null;
+	}, [data?.nativePlaylists, data?.activePlaylistId]);
+
+	const doSavePushPlaylist = async (overwriteActive = false) => {
 		const list = (viewMode === "acc_push" ? recs.accPush : recs.ppPush).slice(0, 15);
 		if (!list.length) return;
+		if (overwriteActive && !activePl) return;
 		setSavingPl(true);
 		setSaveNote(null);
 		try {
@@ -9531,19 +9813,35 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 				repeat: viewMode === "acc_push" ? 2 : 1,
 			}));
 			const label = viewMode === "acc_push" ? `Acc Push Top${entries.length}` : `PP Push Top${entries.length}`;
-			const res = await saveNativePlaylist({
-				name: `[SkillPilot] ${label} (BP${bpLimit})`,
-				entries,
-				characterId: data.characterId,
-				ruleset: data.ruleset,
-				overwrite: false,
-			});
-			setSaveNote({ ok: true, text: `已新建冲榜歌单「${res.name}」（${res.count} 首，已落盘）。重启游戏后即可在 By Playlist 加载。` });
-			onNotifyAction?.({
-				title: `已新建冲榜歌单「${res.name}」· 重启游戏生效`,
-				body: `已写入 ${res.count} 首纯 NM 高收益 ${viewMode === "acc_push" ? "Acc Push" : "PP Push"} 推荐谱面（完整保留倍速与重复次数并强制落盘 IndexedDB）。重启一次 oss!idle 即可在 By Playlist 直接开冲！`,
-				backupCode: "",
-			});
+			if (overwriteActive) {
+				const res = await overwritePlaylistById({
+					playlistId: activePl.id,
+					entries,
+					characterId: data.characterId,
+					ruleset: data.ruleset,
+					backupReason: `${label} 覆盖前自动备份`,
+				});
+				setSaveNote({ ok: true, text: `已热覆盖当前歌单「${res.name}」（${res.count} 首，原单已备份）。By Playlist 挂机中约 2 秒后点底部 ↻ 即热刷新队列！` });
+				onNotifyAction?.({
+					title: `已热覆盖当前歌单「${res.name}」· 2秒热刷新队列`,
+					body: `已写入 ${res.count} 首纯 NM 高收益 ${viewMode === "acc_push" ? "Acc Push" : "PP Push"} 谱面并备份原单。约 2 秒后点底部播放条官方 ↻ 图标即可一键热刷新实时队列！`,
+					backupCode: res.backupRec?.code || "",
+				});
+			} else {
+				const res = await saveNativePlaylist({
+					name: `[SkillPilot] ${label} (BP${bpLimit})`,
+					entries,
+					characterId: data.characterId,
+					ruleset: data.ruleset,
+					overwrite: false,
+				});
+				setSaveNote({ ok: true, text: `已新建冲榜歌单「${res.name}」（${res.count} 首，已落盘）。重启游戏后即可在 By Playlist 加载。` });
+				onNotifyAction?.({
+					title: `已新建冲榜歌单「${res.name}」· 重启游戏生效`,
+					body: `已写入 ${res.count} 首纯 NM 高收益 ${viewMode === "acc_push" ? "Acc Push" : "PP Push"} 推荐谱面（完整保留倍速与重复次数并强制落盘 IndexedDB）。重启一次 oss!idle 即可在 By Playlist 直接开冲！`,
+					backupCode: "",
+				});
+			}
 			onPlaylistsChanged?.();
 		} catch (e) {
 			setSaveNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
@@ -9601,14 +9899,15 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 									: `${rankInfo.onlinePp.toFixed(0)} pp`,
 						),
 					)
-				: h("span", { className: "meta-bar" }, `自校准 NM×${ppData.calib.kNM.toFixed(2)} · 物理库 ${chartStats?.modeledLocal || 0}/${chartStats?.totalLocal || 0} 首（已剔除 HR）`),
+				: h("span", { className: "meta-bar", title: `自校准 NM×${ppData.calib.kNM.toFixed(2)}（已剔除 HR）` }, `物理库 ${chartStats?.modeledLocal || 0}/${chartStats?.totalLocal || 0}`),
+			h("span", { className: "spacer" }),
+			showDiagBanner &&
+				h(
+					"span",
+					{ className: `hint-chip ${accDiag.severity === "warn" ? "" : "is-ok"}`, title: accDiag.text },
+					"准度诊断 ⓘ",
+				),
 		),
-		showDiagBanner &&
-			h(
-				"div",
-				{ className: `notice-strip ${accDiag.severity === "warn" ? "err" : ""}` },
-				h("span", { className: accDiag.severity === "warn" ? "status-err" : "status-ok" }, accDiag.text),
-			),
 		h(
 			"div",
 			{ className: "ctrl-bar" },
@@ -9649,7 +9948,7 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 				h(
 					"button",
 					{ className: "btn", disabled: rankLoading, onClick: doFetchRank, title: "最多 2 次轻量请求拉取当前全服排名与邻近分段梯队" },
-					rankLoading ? "查询中..." : rankInfo ? "刷新全服排名" : "联网估算升名",
+					rankLoading ? "查询中..." : rankInfo ? "刷新排名" : "查排名",
 				),
 				viewMode !== "bp_list" &&
 					h(
@@ -9657,9 +9956,20 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 						{
 							className: "btn btn-green",
 							disabled: savingPl || !(viewMode === "acc_push" ? recs.accPush.length : recs.ppPush.length),
-							onClick: doSavePushPlaylist,
+							onClick: () => doSavePushPlaylist(false),
 						},
-						savingPl ? "写入中..." : "建单 Top15 (重启生效)",
+						savingPl ? "写入中..." : "建单 Top15",
+					),
+				viewMode !== "bp_list" && activePl &&
+					h(
+						"button",
+						{
+							className: "btn btn-primary",
+							disabled: savingPl || !(viewMode === "acc_push" ? recs.accPush.length : recs.ppPush.length),
+							onClick: () => doSavePushPlaylist(true),
+							title: `用 Top15 冲榜谱热覆盖当前歌单「${activePl.name}」(#${activePl.id})，自动先备份原单`,
+						},
+						savingPl ? "写入中..." : "热覆盖当前",
 					),
 			),
 		),
@@ -9976,16 +10286,82 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 		});
 	};
 
-	const doRestoreBackup = async (b) => {
+	const doHotApplyToActive = async (entries, label) => {
+		if (!entries?.length || !activePl) return;
+		setBusy(true);
+		setImportNote(null);
 		try {
-			const dec = decodePlaylistCode(sanitizePlaylistCode(b.code));
-			await doColdCreatePlaylist({
-				name: `${b.name} (还原)`,
-				entries: dec.entries,
-				sourceLabel: `备份「${b.name}」还原`,
+			const res = await overwritePlaylistById({
+				playlistId: activePl.id,
+				entries,
+				characterId: data.characterId,
+				ruleset: data.ruleset,
+				backupReason: `切换应用「${label}」前自动备份`,
 			});
+			setBackups(loadPlaylistBackups());
+			setImportNote({ ok: true, text: `已将「${label}」热覆盖至当前歌单「${res.name}」（${res.count} 条，原单已备份）。约 2 秒后点底部 ↻ 即可热切换队列！` });
+			onNotifyAction?.({
+				title: `已切换覆盖当前歌单「${res.name}」· 2秒热刷新`,
+				body: `已将「${label}」的 ${res.count} 条排布原位写入当前歌单并备份原单。By Playlist 挂机中约 2 秒后点底部播放条官方 ↻ 图标即完成整套歌单热切换！`,
+				backupCode: res.backupRec?.code || "",
+			});
+			onPlaylistsChanged?.();
 		} catch (e) {
 			setImportNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+		} finally {
+			setBusy(false);
+		}
+	};
+
+	const doRestoreBackup = async (b, hotOverwrite = false) => {
+		try {
+			const dec = decodePlaylistCode(sanitizePlaylistCode(b.code));
+			if (hotOverwrite) {
+				await doHotApplyToActive(dec.entries, `备份:${b.name}`);
+			} else {
+				await doColdCreatePlaylist({
+					name: `${b.name} (还原)`,
+					entries: dec.entries,
+					sourceLabel: `备份「${b.name}」还原`,
+				});
+			}
+		} catch (e) {
+			setImportNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+		}
+	};
+
+	const activePl = React.useMemo(() => {
+		if (!playlists.length) return null;
+		return playlists.find((p) => p.id === data?.activePlaylistId) || playlists[0] || null;
+	}, [playlists, data?.activePlaylistId]);
+
+	const doImportOverwriteActive = async () => {
+		if (!parsedImport.ok || !activePl) return;
+		setBusy(true);
+		setImportNote(null);
+		try {
+			const res = await overwritePlaylistById({
+				playlistId: activePl.id,
+				entries: parsedImport.data.entries,
+				characterId: data.characterId,
+				ruleset: parsedImport.data.ruleset || data.ruleset,
+				backupReason: "Base64 分享码覆盖前自动备份",
+			});
+			setBackups(loadPlaylistBackups());
+			setImportNote({
+				ok: true,
+				text: `已覆盖当前歌单「${res.name}」（#${res.id} · ${res.count} 条，原单已自动备份）。By Playlist 挂机中约 2 秒后点游戏底部播放条 ↻ 即可热刷新队列！`,
+			});
+			onNotifyAction?.({
+				title: `已覆盖当前歌单「${res.name}」· 2秒热刷新队列`,
+				body: `已用 Base64 分享码原位覆盖 ${res.count} 条排布并落盘，原歌单已存入历史备份箱。若当前正以 By Playlist 模式挂机，约 2 秒后点击游戏底部播放条弹出的官方 ↻ 图标即可一键热替换整条队列（无需重启）。`,
+				backupCode: res.backupRec?.code || "",
+			});
+			onPlaylistsChanged?.();
+		} catch (e) {
+			setImportNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+		} finally {
+			setBusy(false);
 		}
 	};
 
@@ -10007,9 +10383,8 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 						["backups", `历史备份箱 (${backups.length})`],
 					].map(([id, lbl]) => h("button", { key: id, className: subView === id ? "on" : "", onClick: () => setSubView(id) }, lbl)),
 				),
-				h("span", { className: "meta-bar" }, "所有导入、克隆与还原均走冷启动新建不重名路径，重启游戏即一次性加载倍速与重复次数"),
 				h("span", { className: "spacer" }),
-				subView === "library" && h("button", { className: "btn btn-primary", onClick: () => setSubView("io") }, "粘贴导入 Base64 码"),
+				subView === "library" && h("button", { className: "btn btn-primary", onClick: () => setSubView("io") }, "导入分享码"),
 				subView === "backups" && backups.length > 0 && h("button", { className: "btn btn-xs", onClick: () => { savePlaylistBackups([]); setBackups([]); } }, "清空备份箱"),
 			),
 		),
@@ -10063,7 +10438,17 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 								placeholder: "新歌单名称（自动防重名）",
 								style: { flex: 1, minWidth: "150px" },
 							}),
-							h("button", { className: "btn btn-green", disabled: busy || !parsedImport.ok, onClick: doImportNew }, busy ? "落盘中..." : "冷启动导入新歌单 (重启生效)"),
+							h("button", { className: "btn btn-green", disabled: busy || !parsedImport.ok, onClick: doImportNew, title: "作为不重名新歌单落盘，重启一次游戏生效" }, busy ? "写入中..." : "导入新歌单"),
+							h(
+								"button",
+								{
+									className: "btn btn-primary",
+									disabled: busy || !parsedImport.ok || !activePl,
+									onClick: doImportOverwriteActive,
+									title: activePl ? `用该分享码原位覆盖当前歌单「${activePl.name}」(#${activePl.id})，自动先备份原单；By Playlist 挂机中 2 秒后点底部 ↻ 热刷新` : "未检测到可覆盖的当前歌单",
+								},
+								busy ? "写入中..." : "热覆盖",
+							),
 						),
 					),
 					h(
@@ -10137,7 +10522,8 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 													{ className: "ctr" },
 													h("button", { className: "btn btn-xs", style: { marginRight: "5px" }, onClick: async () => { await copyText(b.code); setCopyMsg(`已复制备份「${b.name}」`); } }, "复制码"),
 													h("button", { className: "btn btn-xs", style: { marginRight: "5px" }, onClick: () => { setImportRaw(b.code); setImportName(b.name); setSubView("io"); } }, "载入编辑"),
-													h("button", { className: "btn btn-xs btn-green", disabled: busy, onClick: () => doRestoreBackup(b) }, "冷启动还原新单"),
+													h("button", { className: "btn btn-xs btn-green", style: { marginRight: "5px" }, disabled: busy, onClick: () => doRestoreBackup(b, false) }, "还原新单"),
+													activePl && h("button", { className: "btn btn-xs btn-primary", disabled: busy, onClick: () => doRestoreBackup(b, true), title: `直接热覆盖还原至当前歌单「${activePl.name}」` }, "热覆盖当前"),
 												),
 											),
 										),
@@ -10201,7 +10587,8 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 													{ className: "ctr" },
 													h("button", { className: "btn btn-xs", style: { marginRight: "5px" }, onClick: () => setExpandedPlId(isExp ? null : pl.id) }, isExp ? "收起明细" : "展开明细"),
 													h("button", { className: "btn btn-xs", style: { marginRight: "5px" }, disabled: !pl.entries.length, onClick: () => doExportPl(pl, true) }, "复制分享码"),
-													h("button", { className: "btn btn-xs btn-green", disabled: busy || !pl.entries.length, onClick: () => doCloneHistoryPl(pl) }, "冷启动克隆"),
+													h("button", { className: "btn btn-xs btn-green", style: { marginRight: "5px" }, disabled: busy || !pl.entries.length, onClick: () => doCloneHistoryPl(pl) }, "克隆"),
+													activePl && pl.id !== activePl.id && h("button", { className: "btn btn-xs btn-primary", disabled: busy || !pl.entries.length, onClick: () => doHotApplyToActive(pl.entries, pl.name), title: `将此歌单热覆盖到当前活跃歌单「${activePl.name}」(#${activePl.id})，2秒后点底部 ↻ 即完成一键切换` }, "热应用"),
 												),
 											);
 											if (!isExp) return [mainRow];
@@ -10306,14 +10693,14 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 			const apiS = apiProfile?.skills?.[sk];
 			const dbS = data?.skillDetails?.[sk] || {};
 			const stS = stateSkMap.get(sk);
+			const hasSt = stS && typeof stS === "object" && (typeof stS.upgrades === "number" || typeof stS.prestige === "number" || stS.level > 0);
 			const hasApi = apiS && typeof apiS.level === "number" && (apiS.level > 0 || apiS.prestige > 0 || apiS.xp > 0 || apiS.upgrades > 0);
-			const hasSt = stS && typeof stS.level === "number" && (stS.level > 0 || stS.prestige > 0 || stS.xp > 0);
-			const level = hasApi ? apiS.level : (hasSt ? Number(stS.level) : Number(dbS.level || 0));
-			const xp = hasApi ? Number(apiS.xp || 0) : (stS?.xp != null ? Number(stS.xp) : Number(dbS.xp || 0));
-			const lifetimeXp = (apiS?.lifetimeXp > 0) ? Number(apiS.lifetimeXp) : (stS?.lifetimeXp != null ? Number(stS.lifetimeXp) : Number(dbS.lifetimeXp || dbS.totalXp || 0));
-			const prestige = hasApi ? Number(apiS.prestige || 0) : (stS?.prestige != null ? Number(stS.prestige) : Number(dbS.prestige || 0));
-			const upgrades = hasApi ? Number(apiS.upgrades || 0) : (stS?.upgrades != null ? Number(stS.upgrades) : Number(dbS.upgrades || 0));
-			const overdrive = hasApi ? Number(apiS.overdrive || 0) : (stS?.overdrive != null ? Number(stS.overdrive) : Number(dbS.overdrive || 0));
+			const level = hasSt && typeof stS.level === "number" ? Number(stS.level) : (hasApi ? apiS.level : Number(dbS.level || 0));
+			const xp = hasSt && typeof stS.xp === "number" ? Number(stS.xp) : (hasApi ? Number(apiS.xp || 0) : Number(dbS.xp || 0));
+			const lifetimeXp = (hasSt && stS.lifetimeXp > 0) ? Number(stS.lifetimeXp) : ((apiS?.lifetimeXp > 0) ? Number(apiS.lifetimeXp) : Number(dbS.lifetimeXp || dbS.totalXp || 0));
+			const prestige = hasSt && typeof stS.prestige === "number" ? Number(stS.prestige) : (hasApi ? Number(apiS.prestige || 0) : Number(dbS.prestige || 0));
+			const upgrades = hasSt && typeof stS.upgrades === "number" ? Number(stS.upgrades) : (hasApi ? Number(apiS.upgrades || 0) : Number(dbS.upgrades || 0));
+			const overdrive = hasSt && typeof stS.overdrive === "number" ? Number(stS.overdrive) : (hasApi ? Number(apiS.overdrive || 0) : Number(dbS.overdrive || 0));
 			out[sk] = { skill: sk, level, xp, lifetimeXp, prestige, upgrades, overdrive };
 		}
 		return out;
@@ -10652,7 +11039,13 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 					),
 				),
 			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "可购基因"), h("span", { className: "metric-v v-mint" }, `${genesAnalysis.affordable.length} 项`)),
-			h("span", { className: "meta-bar" }, paceInfo.note || "基于本地 SQLite 与只读状态测算"),
+			h("span", { className: "spacer" }),
+			subView === "eta" && accDiag.text &&
+				h(
+					"span",
+					{ className: `hint-chip ${accDiag.severity === "warn" ? "" : "is-ok"}`, title: accDiag.text },
+					"准度诊断 ⓘ",
+				),
 		),
 		h(
 			"div",
@@ -10735,12 +11128,6 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 		),
 		syncErr &&
 			h("div", { className: "notice-strip err" }, h("span", { className: "status-err" }, syncErr)),
-		subView === "eta" && accDiag.text &&
-			h(
-				"div",
-				{ className: `notice-strip ${accDiag.severity === "warn" ? "err" : ""}` },
-				h("span", { className: accDiag.severity === "warn" ? "status-err" : "status-ok" }, accDiag.text),
-			),
 		h(
 			"div",
 			{ className: "table-wrap" },
@@ -10756,12 +11143,11 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 								null,
 								h("th", null, "技能"),
 								h("th", { className: "num" }, "当前等级"),
-								h("th", { className: "ctr" }, "转生 / 升级 / Overdrive"),
-								h("th", { className: "num" }, "统计期收益"),
+								h("th", { className: "ctr" }, "状态 / 实时倍率"),
 								h("th", { className: "num" }, "估算时速 XP/h"),
-								h("th", { className: "num" }, goalMode === "next" ? "距下一级 XP" : goalMode === "prestige" ? "距转生 XP" : `距 Lv.${targetLvNum} XP`),
-								h("th", { className: "ctr" }, goalMode === "next" ? "预计升级" : goalMode === "prestige" ? "预计可转生" : `预计 Lv.${targetLvNum}`),
-								h("th", { className: "ctr" }, "快捷冲单"),
+								h("th", { className: "num" }, goalMode === "next" ? "距下一级" : goalMode === "prestige" ? "距转生" : `距 Lv.${targetLvNum}`),
+								h("th", { className: "ctr" }, goalMode === "next" ? "预计升级" : goalMode === "prestige" ? "预计转生" : `预计 Lv.${targetLvNum}`),
+								h("th", { className: "ctr" }, "操作"),
 							),
 						),
 						h(
@@ -10783,22 +11169,23 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 								const focusExtra = (r.skill === "focus" || r.skill === "concentration")
 									? ` · 稳态≤${fmtTime(spFocusDriftModel(effLv).driftHoldSec)}`
 									: "";
+								const curM = spSkillXpMultiplier(r.upgrades, r.overdrive, r.prestige);
+								const cal = data?.xpMultState?.bySkill?.[r.skill];
+								const calTag = cal?.mode === "live-exact" ? "实时精确归一化" : cal?.mode === "anchor" ? `已锚点校准(${cal.anchorCount}图)` : cal?.mode === "epoch-est" ? "转生纪元估算(打1局锁定)" : "历史基准";
 								return h(
 									"tr",
 									{ key: r.skill },
 									h(
 										"td",
-										null,
+										{ title: etInfo.tip },
 										h(
 											"div",
 											{ className: "map-name" },
 											h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}`, style: { marginRight: "6px" }, title: isImm ? "免疫 Mindblock" : "受 Mindblock 衰减" }),
 											`${en} `,
 											h("span", { className: "xp-sub" }, zh),
-											(r.level > 0 || r.prestige > 0) &&
-												h("span", { className: `pill ${etInfo.cls}`, style: { marginLeft: "6px", padding: "0 5px", fontSize: "9.5px" }, title: etInfo.tip }, etInfo.shortLabel),
 										),
-										h("div", { className: "map-ver" }, `转生门槛 Lv.${r.reqPrestLv} · 目标 Lv.${r.goalLv}${focusExtra}`),
+										h("div", { className: "map-ver" }, `Lv.${r.reqPrestLv}转${(r.level > 0 || r.prestige > 0) ? ` · ${etInfo.shortLabel}` : ""}${focusExtra}`),
 									),
 									h(
 										"td",
@@ -10817,24 +11204,21 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 									),
 									h(
 										"td",
-										{ className: "ctr" },
+										{ className: "ctr", title: `转生 P${r.prestige} · 升级 U${r.upgrades} · Overdrive ${r.overdrive.toFixed(2)}σ · 官方倍率 ×${curM.toFixed(2)} (${calTag})` },
 										h(
 											"div",
-											{ className: "stat-cluster" },
-											h("span", { className: `pill ${r.canPrest ? "pill-pass" : ""}`, title: r.canPrest ? "已满足转生等级要求" : `转生次数 ${r.prestige}` }, `P${r.prestige}`),
-											h("span", { className: "pill", title: `已购技能升级 ${r.upgrades} 档` }, `U${r.upgrades}`),
-											r.overdrive > 0 && h("span", { className: "pill pill-ovd", title: `当前累计 Overdrive ${r.overdrive.toFixed(2)} σ` }, `${r.overdrive.toFixed(1)}σ`),
-											(() => {
-												const curM = spSkillXpMultiplier(r.upgrades, r.overdrive, r.prestige);
-												const cal = data?.xpMultState?.bySkill?.[r.skill];
-												const calTag = cal?.mode === "live-exact" ? "实时精确归一化" : cal?.mode === "anchor" ? `已锚点校准(${cal.anchorCount}图)` : cal?.mode === "epoch-est" ? "转生纪元估算(打1局锁定)" : "历史基准";
-												return h("span", { className: "pill pill-xp", title: `官方实时 XP 倍率 c3(U${r.upgrades}, OD${r.overdrive.toFixed(1)}, P${r.prestige}) = ${curM.toFixed(2)}x · ${calTag}` }, `×${curM.toFixed(2)}`);
-											})(),
+											{ className: "stat-cluster", style: { gap: "7px" } },
+											h("span", { className: "stat-plain" }, `P${r.prestige} · U${r.upgrades}${r.overdrive > 0 ? ` · ${r.overdrive.toFixed(1)}σ` : ""}`),
+											h("span", { className: "stat-mult" }, `×${curM.toFixed(2)}`),
 											prestAdv && h("span", { className: `pill ${prestAdv.cls}`, title: prestAdv.tip }, prestAdv.tag),
 										),
 									),
-									h("td", { className: "num" }, r.gained > 0 ? `+${fmtXP(r.gained)}` : "-"),
-									h("td", { className: "num mint-main" }, r.rateH > 0 ? `${fmtXP(r.rateH)}/h` : "-"),
+									h(
+										"td",
+										{ className: "num" },
+										h("div", { className: "mint-main" }, r.rateH > 0 ? `${fmtXP(r.rateH)}/h` : "-"),
+										r.gained > 0 && h("div", { className: "map-ver" }, `本期 +${fmtXP(r.gained)}`),
+									),
 									h("td", { className: "num xp-sub" }, etaDone ? "0" : fmtXP(r.needXp)),
 									h(
 										"td",
@@ -10846,14 +11230,14 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 												"span",
 												{ className: `pill ${etaPillCls}` },
 												etaDone
-													? (goalMode === "prestige" ? "可立即转生" : "已达成")
+													? (goalMode === "prestige" ? "可转生" : "已达成")
 													: Number.isFinite(r.etaH)
 														? `约 ${spFmtEta(r.etaH)}`
 														: r.etaStatus === "once_short"
 															? "单轮不足"
 															: r.etaStatus === "overflow"
 																? ">1年"
-																: "当前无产出",
+																: "无产出",
 											),
 											r.etaSub && h("span", { className: "eta-meta" }, r.etaSub),
 										),
@@ -10868,7 +11252,7 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 												onClick: () => onFocusSkillPlanner?.(r.skill),
 												title: `跳转 Peak 智能编排并一键锁定 ${en} 专属防衰减转生歌单`,
 											},
-											"冲此技能",
+											"冲单",
 										),
 									),
 								);
@@ -11207,6 +11591,24 @@ function readLiveCanvasScore() {
 }
 
 const hudBeatmapMetaPending = new Map(); // bid -> { sr, loved, objects, title } | Promise
+
+function spResolveLiveManiaEffSr(bid, baseSr, rate, modsStr, ppData) {
+	const r = Math.round(Number(rate || 1) * 100) / 100;
+	const cleanMods = normalizeMods(modsStr || "", false);
+	const key = `${Number(bid || 0)}|${r}|${cleanMods}`;
+	const exactSr = ppData?.exactSrByCombo?.get?.(key);
+	if (exactSr > 0) return exactSr;
+	// Pure Mania clockRate SR (NO fake HR 1.08x or EZ 0.82x SR distortion — rosu-pp Mania HR=1.0x SR, EZ applies 0.5x PP directly!)
+	const rawRateSr = Number(baseSr || 0) * Math.pow(clamp(r, 0.5, 2.0), 0.85);
+	if (!(rawRateSr > 0)) return 0;
+	const kCal = cleanMods.includes("HR")
+		? Number(ppData?.calib?.kHR || 1)
+		: cleanMods.includes("EZ")
+			? Number(ppData?.calib?.kEZ || 1)
+			: Number(ppData?.calib?.kNM || 1);
+	const srCal = Math.pow(clamp(kCal, 0.55, 1.6), 1 / 2.2);
+	return Math.max(0.2, rawRateSr * srCal);
+}
 
 function calcLiveManiaPp(effStars, counts, objects, modsStr = "") {
 	if (!(Number(effStars) > 0) || !counts || typeof counts !== "object") return null;
@@ -11713,10 +12115,9 @@ function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpda
 								estPp = 0;
 								fcPp = 0;
 							} else if (baseSr > 0) {
-								const effSr = Math.abs(rate - 1) < 0.001 && !normalizeMods(mods, false).includes("HR") && !normalizeMods(mods, false).includes("EZ")
-									? baseSr
-									: calcEffSr(baseSr, rate, mods);
-								const notes = Math.max(lv.maxObjects || 0, lv.judged, bmInfo?.objects || meta?.objects || 0);
+								const effSr = spResolveLiveManiaEffSr(bid, baseSr, rate, mods, data?.ppData);
+								const chart = bid ? chartCache.get(bid) : null;
+								const notes = Math.max(chart?.totalObjs || 0, bmInfo?.objects || meta?.objects || 0, lv.maxObjects || 0, lv.judged);
 								estPp = calcLiveManiaPp(effSr, lv.counts, notes, mods);
 								if ((lv.counts?.MISS || 0) > 0) {
 									fcPp = calcLiveManiaPp(effSr, { ...lv.counts, MISS: 0 }, notes, mods);
@@ -11928,8 +12329,9 @@ function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpda
 			const bmInfo = resolveHudBeatmapInfo(host, judgeData.bid);
 			if (bmInfo?.loved) return 0;
 			if (bmInfo?.sr > 0) {
-				const effSr = calcEffSr(bmInfo.sr, judgeData.rate || 1, judgeData.mods || "");
-				const p = calcLiveManiaPp(effSr, judgeData.counts, bmInfo.objects || 0, judgeData.mods || "");
+				const effSr = spResolveLiveManiaEffSr(judgeData.bid, bmInfo.sr, judgeData.rate || 1, judgeData.mods || "", data?.ppData);
+				const chart = judgeData.bid ? chartCache.get(judgeData.bid) : null;
+				const p = calcLiveManiaPp(effSr, judgeData.counts, chart?.totalObjs || bmInfo.objects || 0, judgeData.mods || "");
 				if (Number.isFinite(p)) return p;
 			}
 		}
@@ -12740,7 +13142,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 						"div",
 						{ className: "brand-row" },
 						h("h1", { className: "brand-name" }, h("span", { className: "brand-pip" }), "SkillPilot"),
-						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.11"),
+						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.13"),
 					),
 					data &&
 						h(
@@ -12938,10 +13340,11 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 																			return h(
 																				"span",
 																				{
-																					className: "pill pill-xp",
+																					className: "stat-mult",
+																					style: { marginLeft: "4px" },
 																					title: `当前 ${SKILL_LABELS[activeSkill] || activeSkill} 官方实时倍率 ${cal.curMult.toFixed(2)}x (P${cal.prestige} U${cal.upgrades} OD${cal.overdrive.toFixed(1)}) · 状态：${modeTxt}${cal.legacyScale < 0.98 ? ` · 旧纪元缩放 ×${cal.legacyScale.toFixed(2)}` : ""}`,
 																				},
-																				`实时 ×${cal.curMult.toFixed(2)} · ${modeTxt}`,
+																				`×${cal.curMult.toFixed(2)} (${modeTxt})`,
 																			);
 																		})(),
 																	),
@@ -12951,15 +13354,15 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 																	"div",
 																	{ className: "seg" },
 																	[
-																		["median", "近期中位 XP"],
-																		["peak", "单局峰值 XP"],
-																		["xpm", "每分钟 XP/m"],
+																		["median", "实时区间"],
+																		["peak", "当前峰值"],
+																		["xpm", "XP/m"],
 																	].map(([id, label]) =>
 																		h("button", { key: id, className: sortMode === id ? "on" : "", onClick: () => setSortMode(id) }, label),
 																	),
 																),
-																h("button", { className: `btn btn-xs ${dedupe ? "btn-active" : ""}`, onClick: () => setDedupe((v) => !v) }, dedupe ? "同图去重: 开" : "同图去重: 关"),
-																h("button", { className: `btn btn-xs ${hideOutdated ? "btn-active" : ""}`, onClick: () => setHideOutdated((v) => !v) }, hideOutdated ? "隐藏 0XP: 开" : "隐藏 0XP: 关"),
+																h("button", { className: `btn btn-xs ${dedupe ? "btn-active" : ""}`, onClick: () => setDedupe((v) => !v), title: "同一张谱面仅保留最高效的一组倍速/Mods" }, dedupe ? "去重: 开" : "去重: 关"),
+																h("button", { className: `btn btn-xs ${hideOutdated ? "btn-active" : ""}`, onClick: () => setHideOutdated((v) => !v), title: "隐藏近期已跌至 0 XP 的谱面" }, hideOutdated ? "隐0XP: 开" : "隐0XP: 关"),
 															),
 															h(
 																"div",
@@ -13050,9 +13453,9 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 																						fmtXP(it.peakXp),
 																					),
 																					h("td", { className: "num" }, `${fmtXP(it.medXpm)}/m`),
-																					h("td", { className: "ctr" }, h("span", { className: "pill" }, it.heatTag)),
+																					h("td", { className: "ctr heat-txt" }, it.heatTag),
 																					h("td", { className: "ctr" }, h("span", { className: `tag-mb mb-${it.mbLevel}` }, it.mbLabel)),
-																					h("td", { className: "xp-sub" }, it.others),
+																					h("td", { className: "reason-cell", title: it.others }, it.others),
 																				),
 																			),
 																		),
@@ -13695,10 +14098,26 @@ export const mount = (meta, host) => {
 	};
 
 	let lastPlayKey = "";
+	let lastSpeedGateKey = "";
 	try {
 		const checkState = () => {
 			const st = host?.state?.current?.();
 			const isClient7k = detectHostLiveRuleset() === "mania7k";
+			// Instant zero-lag Speed upgrade / prestige watcher (handles both Array & Object host.state.skills!)
+			const spSt = spReadLiveStateSkillsMap(host).get("speed");
+			if (isClient7k && spSt && (typeof spSt.upgrades === "number" || typeof spSt.prestige === "number")) {
+				const sKey = `${Math.round(Number(spSt.prestige || 0))}:${Math.round(Number(spSt.upgrades || 0))}`;
+				if (lastSpeedGateKey && sKey !== lastSpeedGateKey) {
+					charApiCache.at = 0; // bust 30s cache immediately on upgrade/prestige
+					if (open) {
+						if (refreshTimer) clearTimeout(refreshTimer);
+						refreshTimer = setTimeout(() => { refreshNow({ manual: false, forceProfile: true }); }, 250);
+					} else {
+						dirty = true;
+					}
+				}
+				lastSpeedGateKey = sKey;
+			}
 			// Update lightweight liveWarmup WITHOUT cloning `data` (keeps React.useMemo intact & zero lag!)
 			const pl = st?.play;
 			const pKey = pl ? `${pl.beatmapId}:${pl.startedAt}:${pl.endsAt}` : "";
@@ -13811,7 +14230,7 @@ export const mount = (meta, host) => {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v2.11.0 ready — 7K Mania Exclusive · Live XP Multiplier Projection + Speed Rate Gate + Anti-Pushing Peak (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v2.13.0 ready — 7K Mania Exclusive · Clean UI Hierarchy + Exact Live PP + Live XP Multiplier (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {

@@ -4,7 +4,7 @@
 
 **专为 `oss!idle`（7K Mania 专属）打造的原生黑曜石玫红战术挂机与冲榜控制台**
 
-[![Release](https://img.shields.io/badge/release-v2.11.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.13.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
 [![Auto Release CI](https://img.shields.io/github/actions/workflow/status/hinakayuki/oss-idle-SkillPilot/release.yml?branch=main&style=flat-square&label=CI%20%2F%20Release&color=10b981)](https://github.com/hinakayuki/oss-idle-SkillPilot/actions/workflows/release.yml)
 [![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#四大分区与九大战术版块)
 [![AST Safety](https://img.shields.io/badge/addonRules%20AST-0%20violations-38bdf8?style=flat-square)](#核心底层引擎特性)
@@ -17,7 +17,7 @@
 
 ## 简介
 
-**SkillPilot (`v2.11.0` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9+` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），`v2.11.0` 新增 **官方 `xpMultiplier(U, OD, P)` 实时 XP 区间投影与转生纪元自动校准**（彻底解决转生后停留在旧峰值虚高的问题，同步复用至效率榜 / Peak 编排 / 技能 ETA / `NEXT LEVEL` 悬浮卡），叠加 **Speed 转生倍速解锁门禁**、**防冷手且防 Pushing 对称 Peak 控温引擎** 与 **7K `RT` 真实机制纠偏**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
+**SkillPilot (`v2.13.0` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9+` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），`v2.13.0` 完成 **全站信息分层与视觉减负重构**（单行顶栏封顶、去胶囊化微排版、8→7 列表格瘦身与短词化操作），并内置 **局内 PP 计算器 `rosu-pp` 真实星数反推校准**、**全站歌单热覆盖与 2s `↻` 一键热切换套件**、**官方 `xpMultiplier` 实时 XP 区间投影** 与 **防冷手且防 Pushing 对称 Peak 控温引擎**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
 
 ---
 
@@ -92,7 +92,7 @@
    - **单击胶囊** 或按快捷键 **`Ctrl + Shift + K`** 呼出/收起控制台（按 **`Esc`** 快速关闭）；
    - **按住拖拽** 可自由调整上下高度与左/右贴边位置，移开鼠标自动半缩进不挡视野；
    - 点击控制台右上角 **`? 帮助`** 可随时查阅内置完整交互指南。
-3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.11`。
+3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.13`。
 
 <details>
 <summary><b>💡 写入的新歌单如何 100% 稳定加载？（冷启动歌单生效三步曲）</b></summary>
