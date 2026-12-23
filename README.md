@@ -4,7 +4,7 @@
 
 **专为 `oss!idle`（7K Mania 专属）打造的原生黑曜石玫红战术挂机与冲榜控制台**
 
-[![Release](https://img.shields.io/badge/release-v2.13.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.14.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
 [![Auto Release CI](https://img.shields.io/github/actions/workflow/status/hinakayuki/oss-idle-SkillPilot/release.yml?branch=main&style=flat-square&label=CI%20%2F%20Release&color=10b981)](https://github.com/hinakayuki/oss-idle-SkillPilot/actions/workflows/release.yml)
 [![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#四大分区与九大战术版块)
 [![AST Safety](https://img.shields.io/badge/addonRules%20AST-0%20violations-38bdf8?style=flat-square)](#核心底层引擎特性)
@@ -17,7 +17,7 @@
 
 ## 简介
 
-**SkillPilot (`v2.13.0` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9+` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），`v2.13.0` 完成 **全站信息分层与视觉减负重构**（单行顶栏封顶、去胶囊化微排版、8→7 列表格瘦身与短词化操作），并内置 **局内 PP 计算器 `rosu-pp` 真实星数反推校准**、**全站歌单热覆盖与 2s `↻` 一键热切换套件**、**官方 `xpMultiplier` 实时 XP 区间投影** 与 **防冷手且防 Pushing 对称 Peak 控温引擎**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
+**SkillPilot (`v2.14.0` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9+` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），`v2.14.0` 融合 **官方 Mindblock 50 局滑动窗曲线、`/me` 在线反解谱面真实热量自学习、24h 跨圈闭环接缝验证、Acc+Focus 防漂移协同排程、长程编排修复与官方 Lv.100+ 经验断崖转生顾问** (Credit: @/OxalicAcid)，并内置 **全站信息分层与视觉减负重构**、**局内 PP 计算器 `rosu-pp` 真实星数反推校准**、**全站歌单热覆盖与 2s `↻` 一键热切换套件** 与 **官方 `xpMultiplier` 实时 XP 区间投影**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
 
 ---
 
@@ -44,7 +44,7 @@
 - **🌡️ 官方 `0–420m` 热身/疲劳物理复刻（`shared/fatigue.ts`）**
   完整接入单状态 `fatigue.minutes ∈ [0, 420]`、疲劳阈值 `300m`、物理技能经验保留率 `xpKept(f) = 1 - 0.95f`（最低跌至 `5%`）、发挥乘区 `fR(playLevel, fatigue, warmth)` 以及四大耐力热身基因（`Stay Warm` / `Quick Warm-up` / `Well Rested` / `Long Sets`），彻底解决慢速图被误判升温引发的莫名冷手与虚高 ETA。
 - **📐 `Et` 分段收益标尺与智能转生顾问**
-  基于官方 Bot 实力映射曲线 `Et = [[0,0], [90,90], [110,100], [200,120]]`（`0–90` 斜率 `1.0`、`90–110` 折半 `0.5`、`110+` 仅 `0.222`）与转生瞬间 `effectiveLevel` 归零机制，自动识别 **`建议转生` / `建议卡109` / `按基因可转`**，保护 `Focus` 等受 Mindblock 制约的关键准度底座不被盲目清零，并驱动「**智能短板**」一键锁定最高 ROI 技能。
+  基于官方 Bot 实力映射曲线 `Et = [[0,0], [90,90], [110,100], [200,120]]`（`0–90` 斜率 `1.0`、`90–110` 折半 `0.5`、`110+` 仅 `0.222`）、Lv.100+ 单级 `10.1M` 经验断崖与转生瞬间 `effectiveLevel` 归零机制，自动识别 **`建议转生` / `非冲榜可转` / `按基因可转`**（冲榜期暂泊 Lv.100 避开掉准阵痛，空档期分批转生靠 Prestige 叠满 110 有效级），并驱动「**智能短板**」一键锁定最高 ROI 技能。
 - **🎯 准度瓶颈一行诊断与 `Focus` 长曲漂移模型**
   量化 `Accuracy` 50% 按键强制分支与 `Focus` 稳态维持窗口（`25s → 165s` 三次贝塞尔曲线），在体检页与冲榜页精准预警超出当前 `Focus` 稳态时长的后半程掉准/暴死曲目。
 - **🗄️ 独立 `64MB` `.osu` 谱面物理缓存库**

@@ -1,4 +1,4 @@
-// SkillPilot 2.13.0 (7K Mania Exclusive · Scheme-B UI De-Clutter & Visual Hierarchy + Exact Live PP + Live XP Multiplier)
+// SkillPilot 2.14.0 (7K Mania Exclusive · Acc+Focus Synergy, Long-Horizon Peak Engine & Official Lv.100+ Prestige Advisor)
 // Upgrades:
 //  - Scheme-B UI De-Clutter: single-line metric bars (folds banners into compact hover chips), de-pillified tabular skill cells, 8->7 col slimming, short-verb buttons & airy row spacing
 //  - Exact Live PP Calibration: eliminates fake HR/EZ SR distortion in live PP & back-solves exact rosu-pp Star Rating per (bid, rate, mods) from SQLite history
@@ -1459,6 +1459,13 @@ function spPrestigeAdvice(skill, skillObj, { ruleset = "mania7k", immuneSet = MI
 	const geneStr = spGetGeneStrength(genetics, skill);
 
 	if (isImm) {
+		if (skill === "stamina" && Number(skillObj?.upgrades || 0) > 0 && canPrest) {
+			return {
+				tag: "重算热身",
+				cls: "pill-risk",
+				tip: "Stamina 转生会清零耐力升级并改变官方 Peak 热身区间！转生划算但转完后请立刻重新生成 Peak 歌单以免冷手或撞 Pushing。",
+			};
+		}
 		return canPrest
 			? { tag: "建议转生", cls: "pill-pass", tip: "免疫 Mindblock 回满速度极快，转生叠加经验倍率并收割 Overdrive 换基因非常划算。" }
 			: { tag: "满级可转", cls: "pill-pass", tip: `距转生门槛 Lv.${reqLv} 很近，免疫 Mindblock 达标后建议直接转生。` };
@@ -1468,15 +1475,21 @@ function spPrestigeAdvice(skill, skillObj, { ruleset = "mania7k", immuneSet = MI
 			return {
 				tag: "按基因可转",
 				cls: "pill-xp",
-				tip: `当前基因环已覆盖此树（强度 ${geneStr}），若急缺 Overdrive 换 Climaxx 可转生；注意转生后局内 effectiveLevel 会归零，冲榜期建议避开。`,
+				tip: `当前基因环已覆盖此树（强度 ${geneStr}），转生可收割 Overdrive 并永久 +1 有效级/升级上限；注意转生后局内 effectiveLevel 会短暂归零，冲榜期建议避开。`,
 			};
 		}
 		if (effLv < 110) {
-			return {
-				tag: "建议卡109",
-				cls: "pill-risk",
-				tip: "该技能吃 Mindblock 且直接决定局内准度/防漂移！转生会令有效等级摔回 Lv.0 引发较长掉准阵痛；当前基因环未选此树，建议先蹭到有效级 110（约 Lv.109）吃满官方 Et 拐点再视基因需求转生。",
-			};
+			return canPrest
+				? {
+						tag: "非冲榜可转",
+						cls: "pill-risk",
+						tip: `该技能吃 Mindblock 且直接决定局内准度/防漂移；但官方 Lv.100 起存在 10.1M 经验断崖（100→109 需 16.51 亿 XP），不转生硬憋无法触及有效级 110。冲榜期建议暂泊 Lv.${reqLv} 避开掉准阵痛；空档期应分批转生，靠 Prestige 永久叠加有效级与 ×1.1 倍率。`,
+				  }
+				: {
+						tag: "临近转生",
+						cls: "pill-unk",
+						tip: `距转生门槛 Lv.${reqLv} 很近（当前有效级 ${effLv.toFixed(1)}）；满级后若正冲榜可暂泊 Lv.${reqLv}，非冲榜空档期再转生叠 Prestige 冲击 110 有效级拐点。`,
+				  };
 		}
 		return {
 			tag: "可暂不转",
@@ -1838,25 +1851,125 @@ function spWarmShape(upgrades = 0, genes = {}) {
 	return { curve, knots, peakFrom, peakTo, barAt, minutesAtBar };
 }
 
-// Step strained minutes (0..420) across one map play + autopilot gap, modeling longSets & wellRested genes.
-// Calibrated to avoid both Cold hands AND Pushing (>60%): eqShare=0.44 with realistic 1.05x heating & 0.78x cooling slopes.
+// Official Mindblock cubic-bezier curve (Credit: @/OxalicAcid): 50-play / 24h rolling window
+const SP_LEAD_SEC = 2;
+const SP_MIND_EASE = spCubicBezier(0.6, 0, 0.6, 1);
+function spMindFactor(count) {
+	return 1 - 0.75 * SP_MIND_EASE(clamp((Number(count) || 0) / 25, 0, 1));
+}
+
+function spRestMinutes(minutes, elapsedMin, shape, genes = {}) {
+	const m = clamp(Number(minutes) || 0, 0, SP_STRAIN_CAP);
+	const dt = Math.max(0, Number(elapsedMin) || 0);
+	if (dt <= 0) return m;
+	const rate = Number(genes?.restRate || 0);
+	if (!rate) return Math.max(0, m - dt);
+	const peakEnd = shape?.curve?.peakEnd ?? 120;
+	if (m <= peakEnd) return Math.max(0, m - dt);
+	const fastSpan = (m - peakEnd) / (1 + rate);
+	return dt <= fastSpan ? m - dt * (1 + rate) : Math.max(0, peakEnd - (dt - fastSpan));
+}
+
+function spHeatRatePerMin(strainShare, genes = {}) {
+	const span = 4 - 3 * clamp(Number(genes?.strainRate || 0), 0, 0.8);
+	return -1 + span * spStrainEase(clamp(Number(strainShare) || 0, 0, 1), 0.2, 1);
+}
+
+// Online chart strain self-learning from real /me warmup deltas (Credit: @/OxalicAcid)
+function spStrainStoreKey(charId) {
+	return `skillpilot:strain:7k:v1:${charId}`;
+}
+function spPhysicalBandKey(skills) {
+	return SP_PHYSICAL_SKILLS.mania7k
+		.map((k) => `${Math.floor(spEffectiveLevelOf(skills?.[k]) / 5)}.${Number(skills?.[k]?.prestige || 0)}.${Number(skills?.[k]?.upgrades || 0)}`)
+		.join("/");
+}
+function spReadStrainSamples(charId) {
+	if (!charId || charId <= 0) return [];
+	try {
+		const rows = JSON.parse(localStorage.getItem(spStrainStoreKey(charId)) || "[]");
+		const cutoff = Date.now() - 7 * 86400000;
+		return Array.isArray(rows)
+			? rows.filter((x) => x && typeof x.key === "string" && x.at > cutoff && Number.isFinite(x.share) && x.share >= 0 && x.share <= 1).slice(-600)
+			: [];
+	} catch {
+		return [];
+	}
+}
+function spReadLearnedStrainMap(charId, skills) {
+	const grouped = new Map();
+	const result = new Map();
+	const band = spPhysicalBandKey(skills);
+	for (const x of spReadStrainSamples(charId)) {
+		if (x.band !== band) continue;
+		const arr = grouped.get(x.key) || [];
+		arr.push(x.share);
+		grouped.set(x.key, arr);
+	}
+	for (const [k, arr] of grouped) result.set(k, median(arr.slice(-5)));
+	return result;
+}
+function spInferStrainShare(startMin, settledMin, seconds, shape, genes = {}) {
+	if (!(settledMin > 0.02 && settledMin < SP_STRAIN_CAP - 0.02 && seconds >= 15)) return null;
+	const rate = ((settledMin - spRestMinutes(startMin, SP_LEAD_SEC / 60, shape, genes)) * 60) / seconds;
+	const span = 4 - 3 * clamp(Number(genes?.strainRate || 0), 0, 0.8);
+	if (Math.abs(span) < 0.05) return null;
+	const eased = (rate + 1) / span;
+	if (!(eased >= -0.025 && eased <= 1.025)) return null;
+	let lo = 0.2;
+	let hi = 1.0;
+	for (let i = 0; i < 28; i++) {
+		const mid = (lo + hi) * 0.5;
+		if (spStrainEase(mid, 0.2, 1) < eased) lo = mid;
+		else hi = mid;
+	}
+	return (lo + hi) * 0.5;
+}
+function spLearnLivePlayStrain(record, liveWarmup, charId, skills, shape, genes) {
+	const play = record?.play;
+	if (!play || !liveWarmup?.live || !charId || charId <= 0 || record.charId !== charId) return false;
+	if (record.band !== spPhysicalBandKey(skills)) return false;
+	if (normalizeMods(play.mods).includes("NF")) return false;
+	const sec = (Number(play.endsAt || 0) - Number(play.startedAt || 0)) / 1000 - SP_LEAD_SEC;
+	const settled = Number(liveWarmup.minutes);
+	if (!Number.isFinite(settled) || settled <= 0 || !(sec >= 15)) return false;
+	const share = spInferStrainShare(record.startMin, settled, sec, shape, genes);
+	if (share == null) return false;
+	const rateNum = Math.round(Number(play.rate || 1) * 100) / 100;
+	const key = `${Number(play.beatmapId || 0)}|${rateNum}|${normalizeMods(play.mods)}`;
+	const rows = spReadStrainSamples(charId);
+	const at = Number(play.endsAt || Date.now());
+	if (rows.some((x) => Math.abs(x.at - at) < 3000)) return false;
+	rows.push({ at, key, share, band: record.band });
+	try {
+		localStorage.setItem(spStrainStoreKey(charId), JSON.stringify(rows.slice(-600)));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// Step strained minutes (0..420) across one map play + autopilot gap, modeling lead-in rest, longSets & wellRested genes.
+// Returns both settledMin (mid-play peak before gap rest) and nextMin (after post-play autopilot delay).
 function stepWarmupMinutes(curMin, strainShare, durMin, gapMin, shape, genes = {}) {
 	const eqShare = 0.44;
 	const s = clamp(Number(strainShare) || 0, 0.02, 0.98);
 	const d = Math.max(0.2, Number(durMin) || 2);
 	const g = Math.max(0, Number(gapMin) || 0.1);
+	const leadMin = spRestMinutes(curMin, SP_LEAD_SEC / 60, shape, genes);
 	const strainMult = clamp(1 - (Number(genes?.strainRate) || 0), 0.45, 1.0);
 	const peakEnd = shape?.curve?.peakEnd ?? 120;
-	const restMult = curMin > peakEnd ? (1 + (Number(genes?.restRate) || 0)) : 1.0;
+	const restMult = leadMin > peakEnd ? (1 + (Number(genes?.restRate) || 0)) : 1.0;
 	let netPerMin;
 	if (s >= eqShare) {
 		netPerMin = ((s - eqShare) / (1 - eqShare)) * 1.05 * strainMult;
 	} else {
 		netPerMin = -((eqShare - s) / eqShare) * 0.78 * restMult;
 	}
-	const deltaMin = netPerMin * d - g * restMult;
-	const nextMin = clamp(curMin + deltaMin, 0, SP_STRAIN_CAP);
-	return { nextMin, deltaMin, netPerMin };
+	const settledMin = clamp(leadMin + netPerMin * d, 0, SP_STRAIN_CAP);
+	const nextMin = spRestMinutes(settledMin, g, shape, genes);
+	const deltaMin = nextMin - curMin;
+	return { settledMin, nextMin, deltaMin, netPerMin };
 }
 
 // Physics-grounded per-map physical strain share (0..1) & strained-minute delta estimator.
@@ -3539,7 +3652,7 @@ function evaluateSentinelAlerts({ data, host, liveWarmup, prefs, seenMap = {}, n
 		}
 	}
 
-	// 3. Smart Prestige Ready (only for skills recommended to prestige — never nags Focus "建议卡109"!)
+	// 3. Smart Prestige Ready (only for skills recommended to prestige — never nags Acc/Focus/Tech "非冲榜可转"!)
 	if (prefs.sentinelPrestige) {
 		const genetics = (() => { try { return host?.state?.current?.()?.genetics || data.liveProfile?.genetics || null; } catch { return null; } })();
 		for (const sk of data.skills || []) {
@@ -4508,6 +4621,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		livePred: predictLivePlay(host),
 		warmup: warmupState,
 		warmProfile: { staminaUpgrades, warmGenes, shape: warmShape },
+		strainByKey: spReadLearnedStrainMap(characterId, skillDetails),
 		liveProfile,
 		newMaps: [...newlyDetectedMaps],
 		nativePlaylists,
@@ -6229,12 +6343,26 @@ function buildOptimalSchedule(data, config) {
 	const safeHi = peakTo - Math.min(36, peakSpan * 0.28);
 	const targetMin = peakFrom + peakSpan * 0.48;
 
+	const learnedStrainMap = data.strainByKey instanceof Map ? data.strainByKey : new Map();
 	const resolveStrain = (it, primarySkill) => {
+		const rateNum = Math.round(Number(it.rate || 1) * 100) / 100;
+		const sKey = `${Number(it.bid || 0)}|${rateNum}|${normalizeMods(it.rawMods ?? it.mods)}`;
+		const measured = learnedStrainMap.get(sKey);
+		if (typeof measured === "number" && Number.isFinite(measured)) {
+			const spm = spHeatRatePerMin(measured, warmGenes);
+			return {
+				strainShare: measured,
+				strainPerMin: spm,
+				heatTag: spm >= 0.1 ? "实测升温" : spm <= -0.1 ? "实测降温" : "实测稳态",
+				measured: true,
+			};
+		}
 		if (typeof it.strainShare === "number" && Number.isFinite(it.strainShare)) {
 			return {
 				strainShare: it.strainShare,
 				strainPerMin: Number(it.strainPerMin ?? 0),
 				heatTag: it.heatTag || "微稳态",
+				measured: false,
 			};
 		}
 		const sm = estimateMapStrainModel({
@@ -6248,14 +6376,14 @@ function buildOptimalSchedule(data, config) {
 			medGains: it.medGains || it.peakGains || null,
 			primarySkill,
 		});
-		return { strainShare: sm.strainShare, strainPerMin: sm.strainPerMin, heatTag: sm.heatTag };
+		return { strainShare: sm.strainShare, strainPerMin: sm.strainPerMin, heatTag: sm.heatTag, measured: false };
 	};
 
-	// Specialized official-engine affinity weight for Accuracy (99.5% yt gate + HR x1.10) & Focus (t > driftHoldSec + Bt 2..5m)
+	// Specialized official-engine affinity weight for Accuracy (99.5% yt gate + HR x1.10 + Focus drift avoidance) & Focus (t > driftHoldSec + Bt 2..5m)
 	const computeSkillMechMult = (sk, it) => {
 		let m = it.tailDecaying ? 0.62 : 1.0;
+		const dur = Number(it.effDur || 0);
 		if (sk === "focus") {
-			const dur = Number(it.effDur || 0);
 			if (dur <= focusHoldSec + 10) m *= 0.22; // dangerously close to 0-XP driftHold floor on next level-up
 			else if (dur <= focusHoldSec + 26) m *= 0.76;
 			else {
@@ -6265,11 +6393,18 @@ function buildOptimalSchedule(data, config) {
 			if (it.avgAcc >= 97.2) m *= 1.12;
 			else if (it.avgAcc < 95.2) m *= 0.45; // official xt floor hits 0 near 95% at Focus Lv>=50
 		} else if (sk === "accuracy") {
-			if (it.avgAcc >= 98.4) m *= 1.32;
-			else if (it.avgAcc >= 97.4) m *= 1.16;
-			else if (it.avgAcc < 95.8) m *= 0.52;
-			if (String(it.rawMods || "").includes("HR") && it.avgAcc >= 96.8) m *= 1.12; // official HR x1.10 on Accuracy
-			if (it.effDur >= 150) m *= clamp(1 + (Math.min(300, it.effDur) - 150) / 750, 1.0, 1.20);
+			// Official yt gate climbs to 99.5% floor at Acc Lv>=75: strongly prefer ultra-clean >=99.2% maps
+			if (it.avgAcc >= 99.4) m *= 1.44;
+			else if (it.avgAcc >= 98.8) m *= 1.28;
+			else if (it.avgAcc >= 97.8) m *= 1.12;
+			else if (it.avgAcc < 96.5) m *= 0.45;
+			if (String(it.rawMods || "").includes("HR") && it.avgAcc >= 97.5) m *= 1.10; // official HR x1.10 on Accuracy
+			// Avoid Focus-drift tail drops on long songs while Focus effLv < 108 (unless map still holds >=99.3% acc)
+			if (focusDrift && focusDrift.driftFocus > 0.08 && dur > focusHoldSec + 12) {
+				if (it.avgAcc < 99.3) m *= 0.72;
+			} else if (dur >= 140) {
+				m *= clamp(1 + (Math.min(260, dur) - 140) / 900, 1.0, 1.13);
+			}
 		}
 		return m;
 	};
@@ -6315,7 +6450,10 @@ function buildOptimalSchedule(data, config) {
 				: isImmune
 					? maxPerMapImmune
 					: maxPerMapNonImmune;
-			const scaledCap = Math.max(1, Math.round(baseCap * durScale));
+			// Mindblock is a rolling 24h window: NEVER multiply non-immune cap by durScale at 24h!
+			const scaledCap = (isImmune || sk === "memory")
+				? Math.max(1, Math.round(baseCap * durScale))
+				: Math.max(1, baseCap);
 			let cap = scaledCap;
 			if (!isImmune && sk !== "memory") {
 				const usedPenalty = Number(it.c24 || 0);
@@ -6359,7 +6497,7 @@ function buildOptimalSchedule(data, config) {
 			seenKey.add(key);
 			pool.push(candEntry);
 			addedForSk++;
-			if (seenBid.size >= 44) break;
+			if (seenBid.size >= 75) break;
 		}
 		// Fallback if every single unlocked map of this skill was played heavily today: allow top 3 least-fatigued maps for 1 light run
 		if (addedForSk === 0 && restedBackups.length > 0) {
@@ -6403,7 +6541,7 @@ function buildOptimalSchedule(data, config) {
 			const finalMods = normalizeMods(it.rawMods);
 			const remCoolCap = isImm
 				? Math.max(2, Math.round(Math.max(12, maxPerMapImmune) * durScale))
-				: Math.max(1, Math.round(maxPerMapNonImmune * durScale) - Number(it.c24 || 0));
+				: Math.max(1, maxPerMapNonImmune - Number(it.c24 || 0));
 			pool.push({
 				skill: `降温(${SKILL_SHORT[srcSk]?.[0] || srcSk})`,
 				isImmune: isImm,
@@ -6544,16 +6682,40 @@ function buildOptimalSchedule(data, config) {
 	let coldRuns = 0;
 	let hotRuns = 0;
 
-	function effectiveDecayForSkill(sk, item, priorUses) {
-		if (sk === "memory") return Math.max(0.25, 1 - priorUses * 0.12);
+	// Official 50-play & 24h rolling Mindblock queue (Credit: @/OxalicAcid)
+	const planStartAt = Number(data.updatedAt || Date.now());
+	const recentQueue = [];
+	const recentFreqByBid = new Map();
+	for (const rec of (data.recentPlayLog || []).slice(-50)) {
+		const b = Number(rec?.bid || rec?.beatmapId || 0);
+		const at = Number(rec?.playedAt || rec?.at || 0);
+		if (b > 0 && at >= planStartAt - 86400000) {
+			recentQueue.push({ bid: b, at });
+			recentFreqByBid.set(b, (recentFreqByBid.get(b) || 0) + 1);
+		}
+	}
+	const pushRecentPlay = (bid, simAtMs) => {
+		recentQueue.push({ bid, at: simAtMs });
+		recentFreqByBid.set(bid, (recentFreqByBid.get(bid) || 0) + 1);
+		while (recentQueue.length > 50 || (recentQueue.length && recentQueue[0].at < simAtMs - 86400000)) {
+			const old = recentQueue.shift();
+			const rem = (recentFreqByBid.get(old.bid) || 1) - 1;
+			if (rem <= 0) recentFreqByBid.delete(old.bid);
+			else recentFreqByBid.set(old.bid, rem);
+		}
+	};
+
+	function effectiveDecayForSkill(sk, item, priorUses, extraInSlot = 0) {
+		if (sk === "memory") return Math.max(0.25, 1 - (priorUses + extraInSlot) * 0.12);
 		if (data.immuneSet.has(sk)) return 1.0;
-		// RT ("Right Thumb") does NOT mitigate Mindblock in 7K; all non-immune plays share the unified 24h decay curve
-		const totalPlays = Number(item.c24 || 0) + priorUses;
-		return totalPlays <= 1 ? 1.0 : Math.max(0.12, Math.pow(0.75, totalPlays - 1));
+		// RT ("Right Thumb") does NOT mitigate Mindblock in 7K; use official cubic-bezier mindFactor over 50-play/24h window!
+		const freq = (recentFreqByBid.get(item.bid) || 0) + extraInSlot;
+		const effectiveCount = Math.max(freq, Number(item.c24 || 0) > 0 && !recentQueue.length ? Number(item.c24 || 0) + priorUses + extraInSlot : freq);
+		return spMindFactor(effectiveCount);
 	}
 
-	function effectiveDecay(item, priorUses) {
-		return effectiveDecayForSkill(item.isHelper ? item.helperSkill : item.skill, item, priorUses);
+	function effectiveDecay(item, priorUses, extraInSlot = 0) {
+		return effectiveDecayForSkill(item.isHelper ? item.helperSkill : item.skill, item, priorUses, extraInSlot);
 	}
 
 	// Phase-2 Anti-Loop Immune Co-Farm Pool: if non-immune maps hit their safe 24h Mindblock caps before filling target hours,
@@ -6651,6 +6813,7 @@ function buildOptimalSchedule(data, config) {
 			const decay = effectiveDecay(item, used);
 			const durMin = Math.max(0.25, item.rawEffDur / 60);
 			const step = stepWarmupMinutes(simMin, item.strainShare, durMin, gapMin, shape, warmGenes);
+			const settledMin = step.settledMin;
 			const nextMin = step.nextMin;
 			const dMin = step.deltaMin;
 
@@ -6664,6 +6827,21 @@ function buildOptimalSchedule(data, config) {
 			const normXpm = item.isHelper
 				? helperBase * decay
 				: (((item.baseXp * (item.mechMult || 1) * decay) / (item.effDur / 60)) / (skillMaxXpm[item.skill] || 1));
+
+			// Dual-skill co-yield synergy bonus (e.g., Acc+Focus double-dipper maps)
+			let coYieldMult = 1.0;
+			if (!item.isHelper && chosenSkills.length > 1) {
+				let coNormSum = 0;
+				for (const oSk of chosenSkills) {
+					if (oSk === item.skill) continue;
+					const coBase = Number(item.medGains?.[oSk] || 0);
+					if (coBase > 0) {
+						const coDec = effectiveDecayForSkill(oSk, item, used);
+						coNormSum += clamp(((coBase * coDec) / (item.effDur / 60)) / (skillMaxXpm[oSk] || 1), 0, 1.2);
+					}
+				}
+				coYieldMult = 1 + Math.min(0.65, coNormSum * 0.55);
+			}
 
 			const balanceFactor = item.isHelper
 				? 1.0
@@ -6714,12 +6892,12 @@ function buildOptimalSchedule(data, config) {
 					else if (nextMin <= safeHi) warmupFactor = 0.85;
 					else warmupFactor = 0.12;
 				} else {
-					// Inside safe Peak belly [safeLo, safeHi]: full XP priority with gentle centering!
+					// Inside safe Peak belly [safeLo, safeHi]: full XP priority with gentle centering + mid-play settledMin<peakTo guard!
 					if (nextMin < peakFrom) {
 						warmupFactor = 0.01;
-					} else if (nextMin > peakTo - 8) {
-						warmupFactor = 0.008;
-					} else if (nextMin >= safeLo && nextMin <= safeHi) {
+					} else if (settledMin >= peakTo || nextMin > peakTo - 8) {
+						warmupFactor = 0.006;
+					} else if (nextMin >= safeLo && nextMin <= safeHi && settledMin < peakTo - 4) {
 						const distNorm = Math.abs(nextMin - targetMin) / Math.max(12, peakSpan * 0.5);
 						warmupFactor = 1.85 - distNorm * 0.45; // 1.40 .. 1.85 inside safe belly
 					} else if (nextMin >= peakFrom && nextMin <= peakTo - 8) {
@@ -6730,7 +6908,7 @@ function buildOptimalSchedule(data, config) {
 				}
 			}
 
-			const score = normXpm * balanceFactor * spacingFactor * noveltyBoost * warmupFactor;
+			const score = normXpm * coYieldMult * balanceFactor * spacingFactor * noveltyBoost * warmupFactor;
 			if (score > bestScore) {
 				bestScore = score;
 				best = { item, decay };
@@ -6751,13 +6929,26 @@ function buildOptimalSchedule(data, config) {
 		const { item } = best;
 		const usedBefore = mapUses.get(item.bid) || 0;
 
-		// Dynamic repeat scaling: keep non-immune maps (especially Acc/Focus!) rotating at 1..2x per slot to minimize consecutive Mindblock & cooling drift
+		// Smart duration-aware repeat scaling (fixes 4h/8h > 12h/24h inversion & 110-slot early truncation):
+		// - Non-immune 1st plays (usedBefore===0) & Accuracy stay at rep=1 to maximize 100% fresh Mindblock yield
+		// - Heat/Cool helpers stay lean (<=2) so they nudge Warm-up without hogging target budget
+		// - Immune primaries & Phase-2 immune co-farm scale cleanly so 12h/24h fill full budget within 110 native slots
 		const slotsLeft = Math.max(1, MAX_NATIVE_ENTRIES - scheduled.length);
 		const secLeft = Math.max(0, budgetSec - totalSec);
 		const targetSlotSec = secLeft / slotsLeft;
-		const maxSlotRep = (!item.isImmune && !item.isHelper)
-			? (slotsLeft > 20 && precisionSensitive ? 1 : 2)
-			: (hours >= 20 ? 6 : 4);
+		let maxSlotRep;
+		if (item.isHelper && (item.helperType === "heat" || item.helperType === "cool")) {
+			maxSlotRep = 2;
+		} else if (!item.isImmune) {
+			const isAccPrimary = !item.isHelper && item.skill === "accuracy";
+			if (isAccPrimary || (usedBefore === 0 && slotsLeft > 14)) {
+				maxSlotRep = 1;
+			} else {
+				maxSlotRep = targetSlotSec > item.effDur * 1.55 || slotsLeft <= 14 ? 2 : 1;
+			}
+		} else {
+			maxSlotRep = hours >= 20 ? 10 : hours >= 11 ? 5 : 3;
+		}
 		let rep = Math.max(1, Math.min(maxSlotRep, Math.round(targetSlotSec / Math.max(30, item.effDur))));
 		const remCap = Math.max(1, item.cap - usedBefore);
 		rep = Math.min(rep, remCap);
@@ -6772,9 +6963,10 @@ function buildOptimalSchedule(data, config) {
 				let probeMin = simMin;
 				let safe = true;
 				for (let r = 0; r < rep; r++) {
-					probeMin = stepWarmupMinutes(probeMin, item.strainShare, durMin, gapMin, shape, warmGenes).nextMin;
+					const stProbe = stepWarmupMinutes(probeMin, item.strainShare, durMin, gapMin, shape, warmGenes);
+					probeMin = stProbe.nextMin;
 					if (simMin >= peakFrom && probeMin < Math.max(peakFrom + 6, safeLo - 6)) { safe = false; break; }
-					if (simMin <= peakTo && probeMin > upperWall) { safe = false; break; }
+					if (simMin <= peakTo && (stProbe.settledMin >= peakTo || probeMin > upperWall)) { safe = false; break; }
 					// Stop repeating helpers as soon as we return comfortably toward center targetMin!
 					if (item.isHelper && item.helperType === "heat" && probeMin >= Math.min(targetMin, safeLo + 12) && r >= 1) { safe = false; break; }
 					if (item.isHelper && item.helperType === "cool" && probeMin <= Math.max(targetMin, safeHi - 12) && r >= 1) { safe = false; break; }
@@ -6830,12 +7022,14 @@ function buildOptimalSchedule(data, config) {
 				}
 			}
 
+			pushRecentPlay(item.bid, planStartAt + (totalSec + item.effDur * (rIdx + 1)) * 1000);
 			const step = stepWarmupMinutes(simMin, item.strainShare, durMin, gapMin, shape, warmGenes);
 			simMin = step.nextMin;
+			const settledBar = shape.barAt(step.settledMin);
 			const curBar = shape.barAt(simMin);
 			if (curBar < minBar) minBar = curBar;
-			if (curBar > maxBar) maxBar = curBar;
-			if (simMin >= peakFrom && simMin <= peakTo) peakSlots++;
+			if (Math.max(curBar, settledBar) > maxBar) maxBar = Math.max(curBar, settledBar);
+			if (simMin >= peakFrom && step.settledMin < peakTo) peakSlots++;
 			else if (simMin < peakFrom) coldRuns++;
 			else hotRuns++;
 		}
@@ -6861,6 +7055,7 @@ function buildOptimalSchedule(data, config) {
 			simBar,
 			simMin,
 			deltaMin: slotDeltaMin,
+			strainShare: item.strainShare,
 			heatTag: item.heatTag,
 		});
 		totalSec += slotDur;
@@ -6875,6 +7070,43 @@ function buildOptimalSchedule(data, config) {
 		}
 		mapUses.set(item.bid, usedBefore + rep);
 		lastSlotByMap.set(item.bid, scheduled.length - 1);
+	}
+
+	// 24h multi-lap seam verification (Credit: @/OxalicAcid): if looping drifts out of Peak, trim tail to a closed-loop seam
+	const inspectLoop24h = (seq, len = seq.length) => {
+		let lMin = startMin;
+		let elapsed = 0;
+		let entered = lMin >= peakFrom && lMin < peakTo;
+		for (let i = 0; len > 0 && elapsed < 86400 && i < 20000; i++) {
+			const e = seq[i % len];
+			const rCnt = Math.max(1, e.repeat || 1);
+			const dMin = Math.max(0.25, Number(e.effDur || 120) / 60);
+			for (let r = 0; r < rCnt; r++) {
+				const st = stepWarmupMinutes(lMin, e.strainShare ?? 0.44, dMin, gapMin, shape, warmGenes);
+				if (entered && (st.settledMin >= peakTo || st.nextMin < peakFrom)) return { ok: false, exitSec: elapsed };
+				entered ||= st.nextMin >= peakFrom && st.nextMin < peakTo;
+				lMin = st.nextMin;
+				elapsed += Math.max(20, Number(e.effDur || 120) + gapSec);
+				if (elapsed >= 86400) break;
+			}
+		}
+		return { ok: true, exitSec: null };
+	};
+	let loopTrimmed = 0;
+	if (keepPeakWarmup && scheduled.length > 4 && startMin >= peakFrom && startMin < peakTo && !inspectLoop24h(scheduled).ok) {
+		const floorSec = totalSec * 0.84;
+		let curSec = totalSec;
+		for (let cut = scheduled.length - 1; cut >= 4; cut--) {
+			curSec -= scheduled[cut].totalDur || 0;
+			if (curSec < floorSec) break;
+			if (inspectLoop24h(scheduled, cut).ok) {
+				loopTrimmed = scheduled.length - cut;
+				scheduled.length = cut;
+				totalSec = curSec;
+				simMin = scheduled[scheduled.length - 1]?.simMin ?? simMin;
+				break;
+			}
+		}
 	}
 
 	const endMin = simMin;
@@ -6904,6 +7136,8 @@ function buildOptimalSchedule(data, config) {
 		focusShortFiltered,
 		paddedImmuneSec,
 		paddedImmuneRuns,
+		loopTrimmed,
+		learnedStrainCount: learnedStrainMap.size,
 		rateBounds,
 		rateLockedSkipped,
 	};
@@ -9640,7 +9874,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h("span", { className: "brand-pip" }),
 				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.13.0"),
+				h("span", { className: "badge badge-new" }, "v2.14.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -13142,7 +13376,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 						"div",
 						{ className: "brand-row" },
 						h("h1", { className: "brand-name" }, h("span", { className: "brand-pip" }), "SkillPilot"),
-						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.13"),
+						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.14"),
 					),
 					data &&
 						h(
@@ -14099,6 +14333,7 @@ export const mount = (meta, host) => {
 
 	let lastPlayKey = "";
 	let lastSpeedGateKey = "";
+	let activeStrainRec = null;
 	try {
 		const checkState = () => {
 			const st = host?.state?.current?.();
@@ -14124,8 +14359,17 @@ export const mount = (meta, host) => {
 			if (pKey !== lastPlayKey) {
 				const isNewPlayStart = Boolean(pKey);
 				lastPlayKey = pKey;
-				if (isNewPlayStart && open && data && isClient7k) {
-					syncWarmupLive(false);
+				if (isNewPlayStart && isClient7k && data) {
+					const curW = liveWarmup?.live ? liveWarmup : data.warmup;
+					if (curW?.live && Number.isFinite(curW.minutes) && data.characterId > 0) {
+						activeStrainRec = {
+							play: { beatmapId: pl.beatmapId, rate: pl.rate, mods: pl.mods, startedAt: pl.startedAt, endsAt: pl.endsAt },
+							startMin: Number(curW.minutes),
+							charId: data.characterId,
+							band: spPhysicalBandKey(data.skillDetails),
+						};
+					}
+					if (open) syncWarmupLive(false);
 				}
 			}
 			const res = st?.result;
@@ -14135,6 +14379,19 @@ export const mount = (meta, host) => {
 				lastResultKey = key;
 				touchClock();
 				if (!isClient7k) return;
+				// Self-learn real per-map physical strainShare once play settles (Credit: @/OxalicAcid)
+				if (activeStrainRec && activeStrainRec.play?.beatmapId === res.beatmapId && data?.warmProfile?.shape) {
+					const recCopy = activeStrainRec;
+					activeStrainRec = null;
+					setTimeout(async () => {
+						try {
+							const wSnap = await fetchLiveWarmupSnapshot(true);
+							if (wSnap?.live && data?.skillDetails) {
+								spLearnLivePlayStrain(recCopy, wSnap, data.characterId, data.skillDetails, data.warmProfile.shape, data.warmProfile.warmGenes);
+							}
+						} catch { /* ignore */ }
+					}, 1200);
+				}
 				const resGrade = String(res.grade || "").toUpperCase();
 				const isFail = res.passed === false || resGrade === "F" || resGrade === "FAIL";
 				bgFailStreak = isFail ? (bgFailStreak + 1) : 0;
@@ -14230,7 +14487,7 @@ export const mount = (meta, host) => {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v2.13.0 ready — 7K Mania Exclusive · Clean UI Hierarchy + Exact Live PP + Live XP Multiplier (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v2.14.0 ready — 7K Mania Exclusive · Acc+Focus Synergy, Long-Horizon Peak Engine & Official Lv.100+ Prestige Advisor (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {
