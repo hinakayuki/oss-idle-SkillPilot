@@ -1,5 +1,6 @@
-// SkillPilot 2.10.0 (7K Mania Exclusive · Speed Prestige Rate Gate + Anti-Pushing Symmetric Peak Engine + RT Truth Correction)
+// SkillPilot 2.11.0 (7K Mania Exclusive · Live XP Multiplier & Range Projection + Speed Prestige Rate Gate + Anti-Pushing Peak)
 // Upgrades:
+//  - Live XP Multiplier & Range Projection (Scheme A + B): official c3(upgrades, overdrive, prestige) inverse-normalization + Prestige epoch/anchor auto-calibration across Top10, Peak Planner, Skills ETA & NEXT LEVEL HUD
 //  - Speed Prestige Rate-Unlock Gate: aligns with official playManager Ak(upgrades, prestige) = upgrades + prestige (±0.05x/step, [0.50x, 1.50x]) across Planner, Gem Finder, New Maps, PP Push & PassCheck
 //  - Calibrated Anti-Pushing & Anti-Cold Peak Controller: tightens eqShare/heat slope, centers targetMin at ~50% Peak with symmetric driftCool guardrail & lookahead cap below 60% Pushing
 //  - RT (Right Thumb) Truth Correction: removes false "RT reduces Mindblock" logic/auto-injection (verified RT is purely 7K center-lane Layout), relying on true 24h c24 quota, diversity & immune co-farm padding
@@ -923,6 +924,295 @@ function spIsRateUnlocked(rate, bounds) {
 	if (!bounds || !bounds.restricted) return true;
 	const r = Number(rate || 1);
 	return r >= bounds.minRate - 0.001 && r <= bounds.maxRate + 0.001;
+}
+
+// ─── Exact oss!idle Skill XP Multiplier & Live Range Projector (Scheme A + B) ─
+// Official playManager-BCFneF_3.js formula:
+// s3(od) = max(1, min(od, 2.5 * od^log10(2))), i3(u, od) = 1 + 0.1 * u * s3(od), o3(p) = 1.1^p, c3 = i3 * o3
+const SP_OD_LOG10_2 = Math.log10(2);
+const SP_XP_MULT_LEDGER_KEY = "sp_xp_mult_ledger_v1";
+
+function spSkillXpMultiplier(upgrades = 0, overdrive = 0, prestige = 0) {
+	const up = Math.max(0, Number(upgrades) || 0);
+	const od = Math.max(0, Number(overdrive) || 0);
+	const pr = Math.max(0, Number(prestige) || 0);
+	const s3 = od > 0 ? Math.max(1, Math.min(od, 2.5 * Math.pow(od, SP_OD_LOG10_2))) : 1;
+	const i3 = 1 + 0.1 * up * s3;
+	const o3 = Math.pow(1.1, pr);
+	return i3 * o3;
+}
+
+function spQuantileSorted(sortedArr, q) {
+	if (!sortedArr || !sortedArr.length) return 0;
+	if (sortedArr.length === 1) return sortedArr[0];
+	const pos = clamp(q, 0, 1) * (sortedArr.length - 1);
+	const lo = Math.floor(pos);
+	const hi = Math.min(sortedArr.length - 1, lo + 1);
+	const frac = pos - lo;
+	return sortedArr[lo] + (sortedArr[hi] - sortedArr[lo]) * frac;
+}
+
+function spLoadXpMultLedger(charKey) {
+	const empty = { epochs: {}, timeline: [], scoreMults: {} };
+	try {
+		const raw = localStorage.getItem(SP_XP_MULT_LEDGER_KEY);
+		if (!raw) return empty;
+		const parsed = JSON.parse(raw);
+		const entry = parsed?.[charKey];
+		if (!entry || typeof entry !== "object") return empty;
+		return {
+			epochs: entry.epochs && typeof entry.epochs === "object" ? entry.epochs : {},
+			timeline: Array.isArray(entry.timeline) ? entry.timeline : [],
+			scoreMults: entry.scoreMults && typeof entry.scoreMults === "object" ? entry.scoreMults : {},
+		};
+	} catch {
+		return empty;
+	}
+}
+
+function spSaveXpMultLedger(charKey, ledger) {
+	try {
+		const raw = localStorage.getItem(SP_XP_MULT_LEDGER_KEY);
+		const root = raw ? JSON.parse(raw) : {};
+		if (root && typeof root === "object") {
+			root[charKey] = ledger;
+			const keys = Object.keys(root);
+			if (keys.length > 4) {
+				for (const k of keys.slice(0, keys.length - 4)) delete root[k];
+			}
+			localStorage.setItem(SP_XP_MULT_LEDGER_KEY, JSON.stringify(root));
+		}
+	} catch {
+		// ignore quota errors
+	}
+}
+
+function spBuildLiveXpProjector(characterId, skillDetails, skills, rows, now) {
+	const charKey = characterId ? `c_${characterId}` : "c_default";
+	const ledger = spLoadXpMultLedger(charKey);
+	let dirty = false;
+
+	const curMults = {};
+	const curStates = {};
+	let hasAnyKnownSkill = false;
+	for (const sk of skills) {
+		const s = skillDetails?.[sk];
+		const up = Number(s?.upgrades || 0);
+		const od = Number(s?.overdrive || 0);
+		const pr = Number(s?.prestige || 0);
+		const lv = Number(s?.level || 0);
+		if (lv > 0 || pr > 0 || up > 0 || od > 0) hasAnyKnownSkill = true;
+		const mult = spSkillXpMultiplier(up, od, pr);
+		curMults[sk] = +mult.toFixed(4);
+		curStates[sk] = { upgrades: up, overdrive: od, prestige: pr, level: lv, mult: curMults[sk] };
+
+		const ep = ledger.epochs[sk];
+		if (!ep) {
+			if (hasAnyKnownSkill) {
+				ledger.epochs[sk] = { prestige: pr, changedAt: 0, peakMult: curMults[sk], prevPeakMult: 0, lastMult: curMults[sk] };
+				dirty = true;
+			}
+		} else if (pr > Number(ep.prestige || 0)) {
+			// Official Prestige detected! Record exact epoch boundary and pre-Prestige peak multiplier
+			const prevPeak = Math.max(Number(ep.peakMult || 1), Number(ep.lastMult || 1));
+			ledger.epochs[sk] = {
+				prestige: pr,
+				changedAt: now,
+				peakMult: curMults[sk],
+				prevPeakMult: +prevPeak.toFixed(4),
+				lastMult: curMults[sk],
+			};
+			dirty = true;
+		} else if (pr === Number(ep.prestige || 0)) {
+			const nextPeak = Math.max(Number(ep.peakMult || curMults[sk]), curMults[sk]);
+			if (Math.abs(nextPeak - Number(ep.peakMult || 0)) > 0.005 || Math.abs(curMults[sk] - Number(ep.lastMult || 0)) > 0.005) {
+				ep.peakMult = +nextPeak.toFixed(4);
+				ep.lastMult = curMults[sk];
+				dirty = true;
+			}
+		}
+	}
+
+	// Append timeline snapshot only when any skill multiplier shifted by >= 1.5% (zero churn on idle refresh!)
+	if (hasAnyKnownSkill) {
+		const lastSnap = ledger.timeline.length ? ledger.timeline[ledger.timeline.length - 1] : null;
+		let multShifted = !lastSnap;
+		if (lastSnap && lastSnap.m) {
+			for (const sk of skills) {
+				const prevM = Number(lastSnap.m[sk] || 1);
+				if (Math.abs(curMults[sk] - prevM) / Math.max(0.1, prevM) >= 0.015) {
+					multShifted = true;
+					break;
+				}
+			}
+		}
+		if (multShifted) {
+			ledger.timeline.push({ t: now, m: { ...curMults } });
+			if (ledger.timeline.length > 240) ledger.timeline = ledger.timeline.slice(-240);
+			dirty = true;
+		}
+	}
+
+	const tl = ledger.timeline;
+	const firstTlTs = tl.length ? tl[0].t : Infinity;
+
+	const lookupTimelineMult = (playedAt, sk) => {
+		if (!tl.length || playedAt < firstTlTs - 120000) return null;
+		let lo = 0;
+		let hi = tl.length - 1;
+		let best = 0;
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1;
+			if (tl[mid].t <= playedAt + 5000) {
+				best = mid;
+				lo = mid + 1;
+			} else {
+				hi = mid - 1;
+			}
+		}
+		const m = Number(tl[best]?.m?.[sk] || 0);
+		return m > 0 ? m : null;
+	};
+
+	// Tag newly arrived scores with exact play-time multipliers (bounded to latest 800 scoreIds)
+	if (hasAnyKnownSkill && Array.isArray(rows) && rows.length) {
+		let taggedNew = 0;
+		for (let i = Math.max(0, rows.length - 80); i < rows.length; i++) {
+			const r = rows[i];
+			const sid = Number(r?.id || 0);
+			const ts = Number(r?.playedAt || 0);
+			if (!(sid > 0) || ledger.scoreMults[sid]) continue;
+			if (ts >= firstTlTs - 120000 || Math.abs(now - ts) <= 180000) {
+				const snap = {};
+				for (const sk of skills) {
+					snap[sk] = lookupTimelineMult(ts, sk) || curMults[sk];
+				}
+				ledger.scoreMults[sid] = snap;
+				taggedNew++;
+			}
+		}
+		if (taggedNew > 0) {
+			const sKeys = Object.keys(ledger.scoreMults);
+			if (sKeys.length > 800) {
+				sKeys.sort((a, b) => Number(a) - Number(b));
+				for (const k of sKeys.slice(0, sKeys.length - 800)) delete ledger.scoreMults[k];
+			}
+			dirty = true;
+		}
+	}
+
+	if (dirty) spSaveXpMultLedger(charKey, ledger);
+
+	const getMultAtPlay = (scoreId, playedAt, sk) => {
+		if (scoreId > 0 && ledger.scoreMults[scoreId]?.[sk] > 0) {
+			return { mult: Number(ledger.scoreMults[scoreId][sk]), exact: true };
+		}
+		const tlM = lookupTimelineMult(playedAt, sk);
+		if (tlM && tlM > 0) return { mult: tlM, exact: true };
+		return { mult: null, exact: false };
+	};
+
+	// Scheme B: Pre-compute per-skill legacy calibration (Anchor plays vs Prestige Epoch ratio)
+	const calibBySkill = {};
+	const comboBuckets = new Map();
+	if (Array.isArray(rows)) {
+		for (const r of rows) {
+			const sid = Number(r?.id || 0);
+			const bid = Number(r?.beatmapId || 0);
+			const rate = Math.round(Number(r?.rate || 1) * 100) / 100;
+			const mods = normalizeMods(r?.mods || "");
+			const ts = Number(r?.playedAt || 0);
+			let gains = r?.gains;
+			if (typeof gains === "string") {
+				try { gains = JSON.parse(gains); } catch { continue; }
+			}
+			if (!gains || typeof gains !== "object") continue;
+			const ck = `${bid}|${rate}|${mods}`;
+			let b = comboBuckets.get(ck);
+			if (!b) { b = []; comboBuckets.set(ck, b); }
+			b.push({ sid, ts, gains });
+		}
+	}
+
+	for (const sk of skills) {
+		const curM = curMults[sk] || 1;
+		const ep = ledger.epochs[sk] || { prestige: curStates[sk].prestige, changedAt: 0, peakMult: curM, prevPeakMult: 0 };
+		const anchorRatios = [];
+		let exactPlayCount = 0;
+
+		for (const plays of comboBuckets.values()) {
+			const liveVals = [];
+			const legacyVals = [];
+			for (const p of plays) {
+				const v = Number(p.gains[sk] || 0);
+				if (!(v > 0)) continue;
+				const info = getMultAtPlay(p.sid, p.ts, sk);
+				if (info.exact && info.mult > 0) {
+					exactPlayCount++;
+					liveVals.push((v / info.mult) * curM);
+				} else if (ep.changedAt > 0 && p.ts >= ep.changedAt) {
+					liveVals.push(v);
+				} else {
+					legacyVals.push(v);
+				}
+			}
+			if (liveVals.length && legacyVals.length) {
+				const lMed = median(liveVals.slice(-5));
+				const hMed = median(legacyVals.slice(-5));
+				if (lMed > 0 && hMed > 0) {
+					anchorRatios.push(clamp(lMed / hMed, 0.04, 15.0));
+				}
+			}
+		}
+
+		let legacyScale = 1.0;
+		let mode = exactPlayCount > 0 ? "live-exact" : "hist";
+		if (anchorRatios.length > 0) {
+			legacyScale = clamp(median(anchorRatios), 0.04, 15.0);
+			mode = "anchor";
+		} else if (ep.prevPeakMult > curM * 1.12) {
+			legacyScale = clamp(curM / ep.prevPeakMult, 0.05, 1.0);
+			mode = "epoch-est";
+		}
+
+		calibBySkill[sk] = {
+			curMult: curM,
+			upgrades: curStates[sk].upgrades,
+			overdrive: curStates[sk].overdrive,
+			prestige: curStates[sk].prestige,
+			changedAt: ep.changedAt || 0,
+			prevPeakMult: ep.prevPeakMult || 0,
+			legacyScale: +legacyScale.toFixed(4),
+			anchorCount: anchorRatios.length,
+			exactPlayCount,
+			mode,
+		};
+	}
+
+	const projectPlay = (scoreId, playedAt, sk, rawVal) => {
+		const v = Number(rawVal || 0);
+		if (!(v > 0)) return { xp: 0, exact: false, mode: "zero" };
+		const cal = calibBySkill[sk];
+		if (!cal) return { xp: v, exact: false, mode: "hist" };
+		const info = getMultAtPlay(scoreId, playedAt, sk);
+		if (info.exact && info.mult > 0) {
+			return { xp: (v / info.mult) * cal.curMult, exact: true, mode: "live-exact" };
+		}
+		if (cal.changedAt > 0 && playedAt >= cal.changedAt) {
+			return { xp: v, exact: true, mode: "epoch-live" };
+		}
+		return { xp: v * cal.legacyScale, exact: false, mode: cal.mode };
+	};
+
+	const summary = {
+		bySkill: calibBySkill,
+		hasPrestigeDrop: skills.some((sk) => {
+			const c = calibBySkill[sk];
+			return c && (c.mode === "epoch-est" || (c.mode === "anchor" && c.legacyScale < 0.85));
+		}),
+	};
+
+	return { projectPlay, calibBySkill, curMults, summary };
 }
 
 // ─── Exact oss!idle Warm-up / Fatigue Engine (shared/fatigue.ts) ────────────
@@ -3730,6 +4020,24 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 	const now = Date.now();
 	const cutoff24h = now - DAY_MS;
 
+	// Hydrate live authenticated host.api.me({ ruleset }) + public /v1/ profile BEFORE rankings/xpPace so live xpMultiplier(U, OD, P) is exact!
+	const liveProfile = await fetchCharacterFullSnapshot(host, characterId, ruleset, forceProfile).catch(() => null);
+	if (liveProfile?.skills) {
+		for (const sk of skills) {
+			const ls = liveProfile.skills[sk];
+			if (!ls) continue;
+			if (typeof ls.level === "number" && (ls.level > 0 || ls.prestige > 0 || ls.xp > 0 || !skillDetails[sk]?.level)) {
+				skillDetails[sk] = { ...skillDetails[sk], ...ls };
+			}
+			if (ls.level > 0 || ls.prestige > 0) charSkills[sk] = ls.level + (ls.prestige || 0) * 10;
+		}
+	}
+	if (!characterId && liveProfile?.characterId > 0) characterId = liveProfile.characterId;
+	if ((!characterName || characterName.startsWith("Character #")) && liveProfile?.name) characterName = liveProfile.name;
+
+	// Build Scheme A+B Real-Time XP Multiplier & Prestige Epoch Projector (O(N) once per DB refresh, zero render lag!)
+	const xpProj = spBuildLiveXpProjector(characterId, skillDetails, skills, rows, now);
+
 	const estDurMap = new Map();
 	for (let i = 1; i < rows.length; i++) {
 		const prev = rows[i - 1];
@@ -3755,6 +4063,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 	let latestPlay = null;
 
 	for (const r of rows) {
+		const scoreId = Number(r.id || 0);
 		const bid = Number(r.beatmapId);
 		const rate = Math.round(Number(r.rate || 1) * 100) / 100;
 		const mods = normalizeMods(r.mods || "");
@@ -3779,7 +4088,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			plays24hByMap.set(bid, (plays24hByMap.get(bid) || 0) + 1);
 		}
 
-		latestPlay = { bid, rate, mods, acc, miss, pp, playedAt, gains };
+		latestPlay = { scoreId, bid, rate, mods, acc, miss, pp, playedAt, gains };
 
 		const comboKey = `${bid}|${rate}|${mods}`;
 		let arr = comboAllPlays.get(comboKey);
@@ -3787,7 +4096,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			arr = [];
 			comboAllPlays.set(comboKey, arr);
 		}
-		arr.push({ bid, rate, mods, acc, miss, pp, playedAt, gains });
+		arr.push({ scoreId, bid, rate, mods, acc, miss, pp, playedAt, gains });
 	}
 
 	const rankings = {};
@@ -3796,20 +4105,24 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 
 	for (const sk of skills) {
 		const isImmune = immuneSet.has(sk);
+		const skCal = xpProj.calibBySkill[sk] || { curMult: 1, mode: "hist", legacyScale: 1 };
 		const list = [];
 
 		for (const plays of comboAllPlays.values()) {
+			let histPeakXp = 0;
 			let peakXp = 0;
 			let peakGains = null;
 			let posCount = 0;
 			for (const p of plays) {
-				const v = Number(p.gains[sk] || 0);
-				if (v > 0) {
+				const rawV = Number(p.gains[sk] || 0);
+				if (rawV > 0) {
 					posCount++;
-					if (v >= peakXp) {
-						peakXp = v;
+					if (rawV >= histPeakXp) {
+						histPeakXp = rawV;
 						peakGains = p.gains;
 					}
+					const pv = xpProj.projectPlay(p.scoreId, p.playedAt, sk, rawV).xp;
+					if (pv >= peakXp) peakXp = pv;
 				}
 			}
 			if (posCount === 0) continue;
@@ -3820,7 +4133,12 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			const mods = sample.mods;
 
 			const recentPlays = plays.slice(-10);
-			const recentXps = recentPlays.map((p) => Number(p.gains[sk] || 0));
+			let exactRecentCnt = 0;
+			const recentXps = recentPlays.map((p) => {
+				const pr = xpProj.projectPlay(p.scoreId, p.playedAt, sk, p.gains[sk]);
+				if (pr.exact && pr.xp > 0) exactRecentCnt++;
+				return pr.xp;
+			});
 			const last3 = recentXps.slice(-3);
 			const last2 = recentXps.slice(-2);
 			// Quarantine maps that already hit the level-up 0-XP floor cliff (last 3 <= 0, or >=3 plays with last 2 already 0)
@@ -3830,7 +4148,22 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			const rawMedXp = median(recentXps);
 			const tailMeanXp = last3.length ? (last3.reduce((a, b) => a + Math.max(0, b), 0) / last3.length) : rawMedXp;
 			const tailDecaying = !outdated && recentXps.length >= 4 && rawMedXp > 0 && tailMeanXp < rawMedXp * 0.58;
-			const medXp = tailDecaying ? Math.max(1, Math.round(tailMeanXp * 0.7 + rawMedXp * 0.3)) : rawMedXp;
+			const medXp = tailDecaying ? Math.max(1, Math.round(tailMeanXp * 0.7 + rawMedXp * 0.3)) : Math.round(rawMedXp);
+			const posRecent = recentXps.filter((v) => v > 0).sort((a, b) => a - b);
+			const itemCalibMode = exactRecentCnt > 0 ? "live-exact" : skCal.mode;
+			let liveXpLo = medXp;
+			let liveXpHi = medXp;
+			if (posRecent.length >= 3) {
+				const q25 = spQuantileSorted(posRecent, 0.25);
+				const q75 = spQuantileSorted(posRecent, 0.75);
+				const pad = itemCalibMode === "epoch-est" ? 0.14 : 0.04;
+				liveXpLo = Math.max(1, Math.round(Math.min(q25, medXp) * (1 - pad)));
+				liveXpHi = Math.max(liveXpLo, Math.round(Math.max(q75, medXp) * (1 + pad)));
+			} else if (medXp > 0) {
+				const spread = itemCalibMode === "epoch-est" ? 0.18 : 0.10;
+				liveXpLo = Math.max(1, Math.round(medXp * (1 - spread)));
+				liveXpHi = Math.max(liveXpLo, Math.round(medXp * (1 + spread)));
+			}
 			const avgAcc = recentPlays.reduce((a, p) => a + p.acc, 0) / recentPlays.length;
 			const avgMiss = recentPlays.reduce((a, p) => a + p.miss, 0) / recentPlays.length;
 			const avgPp = recentPlays.reduce((a, p) => a + p.pp, 0) / recentPlays.length;
@@ -3861,12 +4194,12 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			}
 
 			const cliffWarn = !outdated && recentXps.length >= 3 && medXp > 0 && peakXp > medXp * 2.2;
-			// Compute true per-skill median gains across recentPlays so Planner accounts for co-produced XP (e.g. LN!) & physical strain
+			// Compute real-time projected per-skill median gains across recentPlays so Planner & ETA reflect live Prestige/Upgrade multipliers!
 			const medGains = {};
 			for (const sKey of skills) {
-				const arrS = recentPlays.map((p) => Number(p.gains?.[sKey] || 0));
+				const arrS = recentPlays.map((p) => xpProj.projectPlay(p.scoreId, p.playedAt, sKey, p.gains?.[sKey]).xp);
 				const mVal = median(arrS);
-				if (mVal > 0) medGains[sKey] = mVal;
+				if (mVal > 0) medGains[sKey] = Math.round(mVal);
 			}
 			const effSr = meta?.sr > 0 ? meta.sr * Math.pow(rate || 1, 0.85) : 0;
 			const strainModel = estimateMapStrainModel({
@@ -3883,7 +4216,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			const heatDelta = strainModel.heatDelta;
 			const heatTag = strainModel.heatTag;
 
-			const others = Object.entries(peakGains || {})
+			const others = Object.entries(medGains)
 				.filter(([k, v]) => k !== sk && Number(v) > 0)
 				.sort((a, b) => Number(b[1]) - Number(a[1]))
 				.slice(0, 2)
@@ -3899,7 +4232,12 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 				rawMods: mods,
 				plays: plays.length,
 				medXp,
-				peakXp,
+				liveXpLo,
+				liveXpHi,
+				peakXp: Math.round(peakXp),
+				histPeakXp: Math.round(histPeakXp),
+				xpCalibMode: itemCalibMode,
+				curMult: skCal.curMult,
 				medXpm,
 				peakXpm,
 				effDur,
@@ -3956,29 +4294,14 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		});
 	}
 
-	// Hydrate live authenticated host.api.me({ ruleset }) + public /v1/ profile (cached 30s, forced on manual/play-end!)
-	const liveProfile = await fetchCharacterFullSnapshot(host, characterId, ruleset, forceProfile).catch(() => null);
-	if (liveProfile?.skills) {
-		for (const sk of skills) {
-			const ls = liveProfile.skills[sk];
-			if (!ls) continue;
-			if (typeof ls.level === "number" && (ls.level > 0 || ls.prestige > 0 || ls.xp > 0 || !skillDetails[sk]?.level)) {
-				skillDetails[sk] = { ...skillDetails[sk], ...ls };
-			}
-			if (ls.level > 0 || ls.prestige > 0) charSkills[sk] = ls.level + (ls.prestige || 0) * 10;
-		}
-	}
-	if (!characterId && liveProfile?.characterId > 0) characterId = liveProfile.characterId;
-	if ((!characterName || characterName.startsWith("Character #")) && liveProfile?.name) characterName = liveProfile.name;
-
 	// Build BP100 / BP200 & Self-Calibrated Mania PP Model from allScoreRows (same ruleset, passed plays)
 	const ppData = buildBpAndPpModel(allScoreRows, ruleset, targetKeys);
 
 	// Calibrate physical ceilings from cached .osu charts for PP Push & New Maps Radar
 	const empCaps = calibratePhysicalCaps({ comboPassStats });
 
-	// Compute real recent XP/h windows (1h, 24h, session) and per-(bid,rate,mods) XP lookup for Skills/Prestige/Genes ETA tab
-	const xpPace = buildSkillXpPace(rows, ruleset, skills, now);
+	// Compute real-time multiplier-projected XP/h windows & per-(bid,rate,mods) XP lookup for Skills/Prestige/Genes ETA & HUD NEXT LEVEL
+	const xpPace = buildSkillXpPace(rows, ruleset, skills, now, xpProj);
 
 	// Exact player warm-up curve (stamina upgrades + live/v1 warm genes) for Peak playlist generator
 	const liveGenetics = host?.state?.current?.()?.genetics || liveProfile?.genetics || null;
@@ -4105,6 +4428,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		passStats: { comboPassStats, mapRateHistory, maxSafeSr, safeSr, limitSr, featureSamples, charSkills, empCaps },
 		ppData,
 		skillDetails,
+		xpMultState: xpProj.summary,
 		xpPace,
 		offlineSummary,
 		recentPreview: summarizeOfflineWindow(rows, {
@@ -4928,7 +5252,7 @@ function spSimulateGeneticsRing(genetics, fallbackSkills = SKILLS_7K, simPicksIn
 
 let SP_LAUNCH_AT = Date.now();
 
-function buildSkillXpPace(rows, ruleset, skills, now) {
+function buildSkillXpPace(rows, ruleset, skills, now, xpProj = null) {
 	const win1h = now - 3600 * 1000;
 	const win24h = now - DAY_MS;
 	const g1h = {};
@@ -4936,8 +5260,8 @@ function buildSkillXpPace(rows, ruleset, skills, now) {
 	const gSess = {};
 	let first1h = 0, first24h = 0, firstSess = 0;
 	let plays1h = 0, plays24h = 0, playsSess = 0;
-	const comboXp = new Map(); // "bid|rate|mods" -> { samples: Map<sk, number[]>, durSec }
-	const mapXpFallback = new Map(); // bid -> { samples: Map<sk, number[]>, durSec }
+	const comboXp = new Map(); // "bid|rate|mods" -> { recent: { [sk]: number[] }, durSec }
+	const mapXpFallback = new Map(); // bid -> { recent: { [sk]: number[] }, durSec }
 
 	for (const sk of skills) {
 		g1h[sk] = 0;
@@ -4954,6 +5278,7 @@ function buildSkillXpPace(rows, ruleset, skills, now) {
 		}
 		if (!gains || typeof gains !== "object") continue;
 
+		const sid = Number(r.id || 0);
 		const ts = Number(r.playedAt || 0);
 		const bid = Number(r.beatmapId);
 		if (!rowMatchesRuleset(ruleset, bid, gains)) continue;
@@ -4961,31 +5286,36 @@ function buildSkillXpPace(rows, ruleset, skills, now) {
 		const mods = normalizeMods(r.mods || "", false);
 		const meta = metaCache.get(bid);
 		const effDur = Math.max(20, (normalizeDurSec(meta?.dur || 0) || 150) / Math.max(0.5, rate));
+		const getV = (sk) => {
+			const raw = Number(gains[sk] || 0);
+			if (!(raw > 0)) return 0;
+			return xpProj ? xpProj.projectPlay(sid, ts, sk, raw).xp : raw;
+		};
 
 		if (ts >= win1h) {
 			if (!first1h || ts < first1h) first1h = ts;
 			plays1h++;
-			for (const sk of skills) g1h[sk] += Number(gains[sk] || 0);
+			for (const sk of skills) g1h[sk] += getV(sk);
 		}
 		if (ts >= win24h) {
 			if (!first24h || ts < first24h) first24h = ts;
 			plays24h++;
-			for (const sk of skills) g24h[sk] += Number(gains[sk] || 0);
+			for (const sk of skills) g24h[sk] += getV(sk);
 		}
 		if (ts >= SP_LAUNCH_AT) {
 			if (!firstSess || ts < firstSess) firstSess = ts;
 			playsSess++;
-			for (const sk of skills) gSess[sk] += Number(gains[sk] || 0);
+			for (const sk of skills) gSess[sk] += getV(sk);
 		}
 
-		// Track recent per-combo & per-map XP for queue & saved-playlist projection
+		// Track real-time projected per-combo & per-map XP for queue & saved-playlist ETA
 		const ck = `${bid}|${rate}|${mods}`;
 		let ce = comboXp.get(ck);
 		if (!ce) { ce = { recent: {}, durSec: effDur }; comboXp.set(ck, ce); }
 		let me = mapXpFallback.get(bid);
 		if (!me) { me = { recent: {}, durSec: effDur }; mapXpFallback.set(bid, me); }
 		for (const sk of skills) {
-			const v = Number(gains[sk] || 0);
+			const v = getV(sk);
 			if (v > 0) {
 				if (!ce.recent[sk]) ce.recent[sk] = [];
 				ce.recent[sk].push(v);
@@ -7900,14 +8230,15 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 				h("span", { className: "metric-k" }, "热身波动"),
 				h("span", { className: `metric-v ${(plan.minBar ?? 0.5) < 0.40 || (plan.maxBar ?? 0.5) > 0.60 ? "v-rose" : "v-mint"}` }, `${Math.round((plan.minBar ?? 0.5) * 100)}%–${Math.round((plan.maxBar ?? 0.5) * 100)}%`),
 			),
-			topSkillGains.map(([sk, v, isPrimary]) =>
-				h(
+			topSkillGains.map(([sk, v, isPrimary]) => {
+				const skMult = data?.xpMultState?.bySkill?.[sk]?.curMult;
+				return h(
 					"div",
-					{ key: sk, className: "metric-item", title: `${SKILL_LABELS[sk] || sk}${isPrimary ? "（已选主攻/联动收益）" : "（热身/降温辅助顺带收益）"}` },
+					{ key: sk, className: "metric-item", title: `${SKILL_LABELS[sk] || sk}${isPrimary ? "（已选主攻/联动收益）" : "（热身/降温辅助顺带收益）"}${skMult ? ` · 当前实时倍率 ${skMult.toFixed(2)}x` : ""}` },
 					h("span", { className: "metric-k" }, SKILL_SHORT[sk]?.[0] || sk),
 					h("span", { className: `metric-v ${isPrimary ? "v-gold" : ""}` }, `+${fmtXP(v)}`),
-				),
-			),
+				);
+			}),
 			h("span", { className: "spacer" }),
 			h(
 				"button",
@@ -9034,7 +9365,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h("span", { className: "brand-pip" }),
 				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.10.0"),
+				h("span", { className: "badge badge-new" }, "v2.11.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -10493,6 +10824,12 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 											h("span", { className: `pill ${r.canPrest ? "pill-pass" : ""}`, title: r.canPrest ? "已满足转生等级要求" : `转生次数 ${r.prestige}` }, `P${r.prestige}`),
 											h("span", { className: "pill", title: `已购技能升级 ${r.upgrades} 档` }, `U${r.upgrades}`),
 											r.overdrive > 0 && h("span", { className: "pill pill-ovd", title: `当前累计 Overdrive ${r.overdrive.toFixed(2)} σ` }, `${r.overdrive.toFixed(1)}σ`),
+											(() => {
+												const curM = spSkillXpMultiplier(r.upgrades, r.overdrive, r.prestige);
+												const cal = data?.xpMultState?.bySkill?.[r.skill];
+												const calTag = cal?.mode === "live-exact" ? "实时精确归一化" : cal?.mode === "anchor" ? `已锚点校准(${cal.anchorCount}图)` : cal?.mode === "epoch-est" ? "转生纪元估算(打1局锁定)" : "历史基准";
+												return h("span", { className: "pill pill-xp", title: `官方实时 XP 倍率 c3(U${r.upgrades}, OD${r.overdrive.toFixed(1)}, P${r.prestige}) = ${curM.toFixed(2)}x · ${calTag}` }, `×${curM.toFixed(2)}`);
+											})(),
 											prestAdv && h("span", { className: `pill ${prestAdv.cls}`, title: prestAdv.tip }, prestAdv.tag),
 										),
 									),
@@ -12403,7 +12740,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 						"div",
 						{ className: "brand-row" },
 						h("h1", { className: "brand-name" }, h("span", { className: "brand-pip" }), "SkillPilot"),
-						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.10"),
+						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.11"),
 					),
 					data &&
 						h(
@@ -12588,6 +12925,25 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 																		{ className: "legend-row" },
 																		h("span", { className: "legend-item" }, h("span", { className: "sdot sdot-imm" }), "免疫衰减"),
 																		h("span", { className: "legend-item" }, h("span", { className: "sdot sdot-mb" }), "吃 Mindblock"),
+																		(() => {
+																			const cal = data?.xpMultState?.bySkill?.[activeSkill];
+																			if (!cal) return null;
+																			const modeTxt = cal.mode === "live-exact"
+																				? "实时归一化"
+																				: cal.mode === "anchor"
+																					? `锚点校准(${cal.anchorCount}图)`
+																					: cal.mode === "epoch-est"
+																						? "转生估算·打1局锁定"
+																						: "历史实测";
+																			return h(
+																				"span",
+																				{
+																					className: "pill pill-xp",
+																					title: `当前 ${SKILL_LABELS[activeSkill] || activeSkill} 官方实时倍率 ${cal.curMult.toFixed(2)}x (P${cal.prestige} U${cal.upgrades} OD${cal.overdrive.toFixed(1)}) · 状态：${modeTxt}${cal.legacyScale < 0.98 ? ` · 旧纪元缩放 ×${cal.legacyScale.toFixed(2)}` : ""}`,
+																				},
+																				`实时 ×${cal.curMult.toFixed(2)} · ${modeTxt}`,
+																			);
+																		})(),
 																	),
 																),
 																h("span", { className: "spacer" }),
@@ -12648,8 +13004,8 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 																				h("th", { className: "ctr" }, "#"),
 																				h("th", null, "谱面 / 难度"),
 																				h("th", { className: "ctr" }, "Rate / Mods"),
-																				h("th", { className: "num" }, "近期中位 XP"),
-																				h("th", { className: "num" }, "单局峰值 XP"),
+																				h("th", { className: "num" }, "实时 XP 区间"),
+																				h("th", { className: "num" }, "当前峰值 XP"),
 																				h("th", { className: "num" }, "每分钟 XP/m"),
 																				h("th", { className: "ctr" }, "热身倾向"),
 																				h("th", { className: "ctr" }, "24h Mindblock"),
@@ -12677,8 +13033,22 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 																						h("div", { className: "map-ver", title: it.version }, `${it.version || `ID:${it.bid}`} · ${fmtTime(it.effDur)} · ${it.avgAcc.toFixed(1)}%`),
 																					),
 																					h("td", { className: "ctr" }, h("span", { className: "pill" }, `${it.rate.toFixed(2)}x ${it.mods}`)),
-																					h("td", { className: "num xp-main" }, fmtXP(it.medXp)),
-																					h("td", { className: "num" }, fmtXP(it.peakXp)),
+																					h(
+																						"td",
+																						{
+																							className: "num xp-main",
+																							title: `实时投影中位 ${fmtXP(it.medXp)} (区间 ${fmtXP(it.liveXpLo ?? it.medXp)}–${fmtXP(it.liveXpHi ?? it.medXp)}) · 当前倍率 ×${(it.curMult || 1).toFixed(2)}${it.histPeakXp > it.peakXp * 1.15 ? ` · 历史未缩放峰值 ${fmtXP(it.histPeakXp)}` : ""}`,
+																						},
+																						it.liveXpHi > it.liveXpLo ? `${fmtXP(it.liveXpLo)}–${fmtXP(it.liveXpHi)}` : fmtXP(it.medXp),
+																					),
+																					h(
+																						"td",
+																						{
+																							className: "num",
+																							title: it.histPeakXp > it.peakXp * 1.15 ? `当前实时倍率下峰值 ${fmtXP(it.peakXp)}（历史未缩放最高 ${fmtXP(it.histPeakXp)}）` : `当前实时倍率下最高 ${fmtXP(it.peakXp)}`,
+																						},
+																						fmtXP(it.peakXp),
+																					),
 																					h("td", { className: "num" }, `${fmtXP(it.medXpm)}/m`),
 																					h("td", { className: "ctr" }, h("span", { className: "pill" }, it.heatTag)),
 																					h("td", { className: "ctr" }, h("span", { className: `tag-mb mb-${it.mbLevel}` }, it.mbLabel)),
@@ -13441,7 +13811,7 @@ export const mount = (meta, host) => {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v2.10.0 ready — 7K Mania Exclusive · Speed Rate Gate + Anti-Pushing Peak Engine + RT Truth (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v2.11.0 ready — 7K Mania Exclusive · Live XP Multiplier Projection + Speed Rate Gate + Anti-Pushing Peak (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {
