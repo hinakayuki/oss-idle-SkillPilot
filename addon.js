@@ -1,9 +1,9 @@
-// SkillPilot 2.9.1 (7K Mania Exclusive · Zero-Stutter Gem Cache & Render Throttle + Targeted Acc/Focus Peak Engine + UI De-Clutter)
+// SkillPilot 2.10.0 (7K Mania Exclusive · Speed Prestige Rate Gate + Anti-Pushing Symmetric Peak Engine + RT Truth Correction)
 // Upgrades:
-//  - 7K Mania Exclusive Architecture: permanently locks ruleset, SQLite score/XP joins, .osu 64MB cache, HUD & playlists to mania7k (zero 4K cross-pollution)
-//  - Targeted Acc & Focus Anti-Decay Peak Engine: models official played.js Focus zero-zone (t <= driftHoldMs), Accuracy 99.5% yt gate & HR x1.1 synergy,
-//    24h c24 remaining-quota deduction, tail-zero cliff quarantine, high-belly Peak warmth lock (100% fR), and Phase-2 immune co-farm anti-loop padding
-//  - Module B UI Visual De-Cluttering: progressive-disclosure Planner cap drawer, single-row Skills ETA toolbar, symmetric 5x2 7K Genetics Ring grid & balanced Settings cards
+//  - Speed Prestige Rate-Unlock Gate: aligns with official playManager Ak(upgrades, prestige) = upgrades + prestige (±0.05x/step, [0.50x, 1.50x]) across Planner, Gem Finder, New Maps, PP Push & PassCheck
+//  - Calibrated Anti-Pushing & Anti-Cold Peak Controller: tightens eqShare/heat slope, centers targetMin at ~50% Peak with symmetric driftCool guardrail & lookahead cap below 60% Pushing
+//  - RT (Right Thumb) Truth Correction: removes false "RT reduces Mindblock" logic/auto-injection (verified RT is purely 7K center-lane Layout), relying on true 24h c24 quota, diversity & immune co-farm padding
+//  - Retains Zero-Stutter Gem Cache, Targeted Acc/Focus Peak Engine, Sentinel, HUD Pro & 0 addonRules AST violations.
 
 const OVERLAY_ID = "addon-skillpilot";
 const HOTKEY = { key: "k", code: "KeyK", ctrl: true, shift: true };
@@ -227,7 +227,6 @@ const DEFAULT_PREFS = {
 	// Default Peak Planner parameters
 	defaultPlanHours: 12, // 4 | 8 | 12 | 24
 	defaultKeepPeak: true,
-	defaultAutoRT: true,
 	defaultMaxNonImm: 6, // 3 | 6 | 8
 	defaultMaxImm: 10, // 5 | 10 | 15 | 20
 	// Idle Sentinel Alerts (low-noise milestone & fatigue monitor)
@@ -275,7 +274,6 @@ function normalizePrefs(parsed) {
 		hudNextCount,
 		defaultPlanHours,
 		defaultKeepPeak: parsed.defaultKeepPeak !== false,
-		defaultAutoRT: parsed.defaultAutoRT !== false,
 		defaultMaxNonImm,
 		defaultMaxImm,
 		sentinelEnabled: parsed.sentinelEnabled !== false,
@@ -881,19 +879,50 @@ function csvCell(v) {
 	return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
-function normalizeMods(modsStr, addRT = false) {
+function normalizeMods(modsStr) {
 	const list = String(modsStr || "")
 		.split(",")
 		.map((s) => s.trim().toUpperCase())
 		.filter((s) => /^[A-Z]{2}$/.test(s));
 	const set = new Set(list);
-	if (addRT) set.add("RT");
 	const order = ["EZ", "NF", "HR", "SD", "PF", "JT", "HD", "FL", "RT"];
 	const out = order.filter((m) => set.has(m));
 	for (const m of set) {
 		if (!out.includes(m)) out.push(m);
 	}
 	return out.join(",");
+}
+
+// Official oss!idle Speed rate-unlock formula from playManager-BCFneF_3.js:
+// Ak(upgrades, prestige) = upgrades + prestige; Vs = 0.05; minRate = max(0.50, 1 - steps*0.05); maxRate = min(1.50, 1 + steps*0.05)
+function spUnlockedRateBounds(data) {
+	const apiSp = data?.liveProfile?.skills?.speed;
+	const dbSp = data?.skillDetails?.speed;
+	const hasApi = Boolean(apiSp && (apiSp.level > 0 || apiSp.prestige > 0 || apiSp.upgrades > 0));
+	const hasDb = Boolean(dbSp && (dbSp.level > 0 || dbSp.prestige > 0 || dbSp.upgrades > 0));
+	if (!hasApi && !hasDb) {
+		return { minRate: 0.50, maxRate: 1.50, steps: 10, upgrades: 0, prestige: 0, restricted: false, known: false };
+	}
+	const upgrades = hasApi && typeof apiSp.upgrades === "number" ? Number(apiSp.upgrades) : Number(dbSp?.upgrades ?? 0);
+	const prestige = hasApi && typeof apiSp.prestige === "number" ? Number(apiSp.prestige) : Number(dbSp?.prestige ?? 0);
+	const steps = Math.max(0, Math.round(upgrades) + Math.round(prestige));
+	const minRate = Math.round(Math.max(0.50, 1 - steps * 0.05) * 100) / 100;
+	const maxRate = Math.round(Math.min(1.50, 1 + steps * 0.05) * 100) / 100;
+	return {
+		minRate,
+		maxRate,
+		steps,
+		upgrades: Math.round(upgrades),
+		prestige: Math.round(prestige),
+		restricted: minRate > 0.501 || maxRate < 1.499,
+		known: true,
+	};
+}
+
+function spIsRateUnlocked(rate, bounds) {
+	if (!bounds || !bounds.restricted) return true;
+	const r = Number(rate || 1);
+	return r >= bounds.minRate - 0.001 && r <= bounds.maxRate + 0.001;
 }
 
 // ─── Exact oss!idle Warm-up / Fatigue Engine (shared/fatigue.ts) ────────────
@@ -1473,9 +1502,9 @@ function spWarmShape(upgrades = 0, genes = {}) {
 }
 
 // Step strained minutes (0..420) across one map play + autopilot gap, modeling longSets & wellRested genes.
-// Uses a slightly conservative equilibrium threshold (0.52) so playlists never underestimate cooling and cause cold hands.
+// Calibrated to avoid both Cold hands AND Pushing (>60%): eqShare=0.44 with realistic 1.05x heating & 0.78x cooling slopes.
 function stepWarmupMinutes(curMin, strainShare, durMin, gapMin, shape, genes = {}) {
-	const eqShare = 0.52;
+	const eqShare = 0.44;
 	const s = clamp(Number(strainShare) || 0, 0.02, 0.98);
 	const d = Math.max(0.2, Number(durMin) || 2);
 	const g = Math.max(0, Number(gapMin) || 0.1);
@@ -1484,9 +1513,9 @@ function stepWarmupMinutes(curMin, strainShare, durMin, gapMin, shape, genes = {
 	const restMult = curMin > peakEnd ? (1 + (Number(genes?.restRate) || 0)) : 1.0;
 	let netPerMin;
 	if (s >= eqShare) {
-		netPerMin = ((s - eqShare) / (1 - eqShare)) * 0.85 * strainMult;
+		netPerMin = ((s - eqShare) / (1 - eqShare)) * 1.05 * strainMult;
 	} else {
-		netPerMin = -((eqShare - s) / eqShare) * 0.92 * restMult;
+		netPerMin = -((eqShare - s) / eqShare) * 0.78 * restMult;
 	}
 	const deltaMin = netPerMin * d - g * restMult;
 	const nextMin = clamp(curMin + deltaMin, 0, SP_STRAIN_CAP);
@@ -1536,9 +1565,9 @@ function estimateMapStrainModel({
 		? (effSr / safeSr)
 		: clamp(0.45 + (Number(avgPp || 0) / 460), 0.35, 1.12);
 
-	// Slowing down (<1.0x) drastically cuts physical wrist/finger strain (e.g. 0.7x Samsa HR cools hard <<<)
-	const rateFactor = r < 1.0 ? Math.pow(r, 1.45) : (1 + (r - 1.0) * 0.35);
-	const srLoad = clamp((srRatio - 0.52) / 0.55, 0, 1.15);
+	// Slowing down (<1.0x) cuts physical wrist/finger strain; mid-high SR maps (>=0.46 safeSr) contribute real warmth
+	const rateFactor = r < 1.0 ? Math.pow(r, 1.45) : (1 + (r - 1.0) * 0.38);
+	const srLoad = clamp((srRatio - 0.46) / 0.56, 0, 1.18);
 
 	// Core physical skills (speed/jacks/stamina) heat strongly; LN-only heats modestly only at full/fast speed;
 	// pure non-physical maps (accuracy/focus/sv/memory/technical/independence) barely strain physical muscles.
@@ -2740,8 +2769,8 @@ function lengthMultiplier(effSec) {
 	return +(1 + 2 * Math.pow((effSec - 120) / 180, 1.8)).toFixed(2);
 }
 
-// Skill-aware safe initial rate recommender for brand-new 7K maps (supports fast=true 5-rate targeted probe for full-library Gem Mining!)
-function recommendNewMapRate(mapInfo, passStats, { fast = false } = {}) {
+// Skill-aware safe initial rate recommender for brand-new 7K maps (respects unlocked Speed rateBounds & fast=true 5-rate probe!)
+function recommendNewMapRate(mapInfo, passStats, { fast = false, rateBounds = null } = {}) {
 	const d = normalizeDurSec(mapInfo.dur) || 150;
 	const baseSr = Number(mapInfo.sr || 0);
 	const chart = mapInfo.bid ? chartCache.get(Number(mapInfo.bid)) : null;
@@ -2750,19 +2779,22 @@ function recommendNewMapRate(mapInfo, passStats, { fast = false } = {}) {
 	const charSkills = passStats?.charSkills || null;
 	const empCaps = passStats?.empCaps || null;
 	const safeAnchor = Number(passStats?.safeSr || 0);
+	const minR = rateBounds?.restricted ? rateBounds.minRate : 0.50;
+	const maxR = rateBounds?.restricted ? rateBounds.maxRate : 1.50;
 	let rates;
 	if (fast) {
 		const rCenter = (safeAnchor > 0 && baseSr > 0)
-			? clamp(Math.round(Math.pow((safeAnchor * 0.90) / baseSr, 1 / 0.85) * 20) / 20, 0.55, 1.45)
-			: 1.0;
+			? clamp(Math.round(Math.pow((safeAnchor * 0.90) / baseSr, 1 / 0.85) * 20) / 20, minR, maxR)
+			: clamp(1.0, minR, maxR);
 		const rSet = new Set();
 		for (const cand of [rCenter - 0.15, rCenter - 0.05, rCenter, rCenter + 0.05, rCenter + 0.15, 1.0]) {
-			rSet.add(Math.round(clamp(cand, 0.50, 1.50) * 20) / 20);
+			rSet.add(Math.round(clamp(cand, minR, maxR) * 20) / 20);
 		}
 		rates = [...rSet].sort((a, b) => a - b);
 	} else {
 		rates = [];
-		for (let r = 0.5; r <= 1.501; r += 0.05) rates.push(Math.round(r * 100) / 100);
+		for (let r = minR; r <= maxR + 0.001; r += 0.05) rates.push(Math.round(r * 100) / 100);
+		if (!rates.length) rates.push(1.0);
 	}
 	const simTrials = fast ? 5 : 15;
 
@@ -2875,8 +2907,10 @@ function buildUnplayedGemPool(data, maxPlayCap = 5) {
 	const focusEff = spGetFocusEffLevel(ruleset, data.skillDetails);
 	const focusDrift = focusEff != null ? spFocusDriftModel(focusEff) : null;
 	const safeSr = Number(data.passStats?.safeSr || 0);
+	const rateBounds = spUnlockedRateBounds(data);
 	const safeKey = Math.round(safeSr * 50);
 	const capKey = Math.round(Number(data.passStats?.empCaps?.empPeakNps || 0) * 5);
+	const rateKey = `${rateBounds.minRate}|${rateBounds.maxRate}`;
 
 	const rawEntries = [];
 	const candidates = [];
@@ -2893,7 +2927,7 @@ function buildUnplayedGemPool(data, maxPlayCap = 5) {
 		const sr = Number(meta.sr || 0);
 		let rec;
 		const hit = gemMapEvalCache.get(bid);
-		if (hit && hit.chart === chart && hit.sr === sr && hit.dur === dur && hit.safeKey === safeKey && hit.capKey === capKey) {
+		if (hit && hit.chart === chart && hit.sr === sr && hit.dur === dur && hit.safeKey === safeKey && hit.capKey === capKey && hit.rateKey === rateKey) {
 			rec = hit.rec;
 		} else {
 			rec = recommendNewMapRate({
@@ -2903,9 +2937,9 @@ function buildUnplayedGemPool(data, maxPlayCap = 5) {
 				lnRatio: Number(chart.lnRatio ?? meta.lnRatio ?? 0),
 				objects: Number(chart.totalObjs ?? meta.objects ?? 0),
 				bpm: Number(meta.bpm || 0),
-			}, data.passStats, { fast: true });
+			}, data.passStats, { fast: true, rateBounds });
 			if (gemMapEvalCache.size > 4500) gemMapEvalCache.clear();
-			gemMapEvalCache.set(bid, { chart, sr, dur, safeKey, capKey, rec });
+			gemMapEvalCache.set(bid, { chart, sr, dur, safeKey, capKey, rateKey, rec });
 		}
 
 		const passRatePct = Number(rec.pred?.passRatePct ?? 0);
@@ -3714,7 +3748,6 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 	}
 
 	const plays24hByMap = new Map();
-	const plays24hNoRtByMap = new Map();
 	let todayCount = 0;
 	let matchedPlays = 0;
 	const uniqueMaps = new Set();
@@ -3724,7 +3757,7 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 	for (const r of rows) {
 		const bid = Number(r.beatmapId);
 		const rate = Math.round(Number(r.rate || 1) * 100) / 100;
-		const mods = normalizeMods(r.mods || "", false);
+		const mods = normalizeMods(r.mods || "");
 		const acc = Number(r.accuracy || 0) * 100;
 		const miss = Number(r.MISS || 0);
 		const pp = Number(r.pp || 0);
@@ -3744,9 +3777,6 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 		if (playedAt >= cutoff24h) {
 			todayCount++;
 			plays24hByMap.set(bid, (plays24hByMap.get(bid) || 0) + 1);
-			if (!mods.includes("RT")) {
-				plays24hNoRtByMap.set(bid, (plays24hNoRtByMap.get(bid) || 0) + 1);
-			}
 		}
 
 		latestPlay = { bid, rate, mods, acc, miss, pp, playedAt, gains };
@@ -3815,15 +3845,14 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 			const peakXpm = peakXp / (effDur / 60);
 
 			const c24 = plays24hByMap.get(bid) || 0;
-			const c24NoRt = plays24hNoRtByMap.get(bid) || 0;
 			let mbLevel = "fresh";
 			let mbLabel = isImmune ? "免疫" : `${c24}次/24h`;
 			if (isImmune) {
 				mbLevel = "immune";
-			} else if (c24NoRt >= 6 || c24 >= 12) {
+			} else if (c24 >= 6) {
 				mbLevel = "hot";
 				mbLabel = `衰减高 (${c24}次)`;
-			} else if (c24NoRt >= 3 || c24 >= 7) {
+			} else if (c24 >= 3) {
 				mbLevel = "warm";
 				mbLabel = `轻衰减 (${c24}次)`;
 			} else {
@@ -3885,7 +3914,6 @@ async function analyzeDatabase(host, offlineWindow = null, { forceProfile = fals
 				heatDelta,
 				heatTag,
 				c24,
-				c24NoRt,
 				mbLevel,
 				mbLabel,
 				cliffWarn: cliffWarn || tailDecaying,
@@ -4438,9 +4466,12 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
 	const focusEffLv = spGetFocusEffLevel(data.ruleset, data.skillDetails);
 	const focusDrift = focusEffLv != null ? spFocusDriftModel(focusEffLv) : null;
 
-	// 1. PP Push Candidates (NM-only, NO HR): distinct bands for BP100 (Top100主力) vs BP200 (BP101-200扩容补底)
+	// 1. PP Push Candidates (NM-only, NO HR, strictly within unlocked Speed rate bounds!)
+	const rateBounds = spUnlockedRateBounds(data);
 	const ppCandidates = [];
-	const testRates = [0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30];
+	const allTestRates = [0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30];
+	const testRates = allTestRates.filter((r) => spIsRateUnlocked(r, rateBounds));
+	if (!testRates.length) testRates.push(1.00);
 
 	for (const [bid, m] of metaCache.entries()) {
 		if (!m || !(m.sr > 0)) continue;
@@ -4542,6 +4573,7 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
 	for (let idx = startIdx; idx < endIdx; idx++) {
 		const bp = ppData.bpList[idx];
 		if (String(bp.mods || "").includes("HR")) continue; // Exclude HR from Acc Push as well
+		if (!spIsRateUnlocked(bp.rate || 1, rateBounds)) continue; // Respect Speed Prestige rate unlock bounds!
 		const maxCurAcc = accTier === "limit" ? 98.6 : accTier === "normal" ? 97.9 : 97.2;
 		if (bp.acc >= maxCurAcc || bp.acc < 85.0) continue;
 
@@ -5671,12 +5703,11 @@ function getSortedTop10(items, sortMode, dedupeMap = true, hideOutdated = true) 
 	return out;
 }
 
-// ─── Stage 2 (v2.3.0): Strained-Minutes (0..420m) Closed-Loop Peak Playlist Generator ──
+// ─── Stage 2 (v2.10.0): Speed-Gated Anti-Pushing & Anti-Cold Peak Playlist Generator ──
 function buildOptimalSchedule(data, config) {
 	const {
 		targetSkills,
 		hours = 12,
-		autoRT = true,
 		keepPeakWarmup = true,
 		minUniqueMaps = 10,
 		maxPerMapNonImmune = 6,
@@ -5686,17 +5717,18 @@ function buildOptimalSchedule(data, config) {
 		gapSec = 6,
 	} = config;
 
+	const rateBounds = spUnlockedRateBounds(data);
 	const chosenSkills = (targetSkills || []).filter((s) => data.skills.includes(s));
 	if (!chosenSkills.length) {
 		return {
 			entries: [], totalSec: 0, expectedBySkill: {}, mapCount: 0, peakRatio: 1,
 			coldRuns: 0, hotRuns: 0, startBar: 0.5, endBar: 0.5, minBar: 0.5, maxBar: 0.5,
 			startMin: 0, endMin: 0, peakRange: [15, 180], hasWarmers: false, hasCoolers: false, targetSkills: [],
+			rateBounds, rateLockedSkipped: 0,
 		};
 	}
 
 	const budgetSec = Math.max(1800, Number(hours) * 3600);
-	const canUseRT = Boolean(autoRT);
 	const durScale = Number(hours) > 12 ? (Number(hours) / 12) : 1;
 	const gapMin = Math.max(0.05, Number(gapSec || 6) / 60);
 
@@ -5716,14 +5748,11 @@ function buildOptimalSchedule(data, config) {
 	const peakTo = shape.peakTo;
 	const peakSpan = Math.max(10, peakTo - peakFrom);
 
-	// Asymmetric Cold-Hands-Proof Sweet Band inside [peakFrom, peakTo]:
-	// When Accuracy or Focus is targeted, enforce an elevated high-belly floor so warmth stays pinned at 1.00
-	// (prevents physical unpureness from stealing Accuracy's 50% note branch or dropping below the 99.5% yt gate).
-	const safeLo = precisionSensitive
-		? (peakFrom + Math.min(36, peakSpan * 0.30))
-		: (peakFrom + Math.min(28, peakSpan * 0.24));
-	const safeHi = peakTo - Math.min(24, peakSpan * 0.16);
-	const targetMin = peakFrom + peakSpan * (precisionSensitive ? 0.59 : 0.56);
+	// Symmetric Anti-Cold + Anti-Pushing Sweet Band inside [peakFrom, peakTo]:
+	// Centers targetMin right near ~50% Peak with strong cushions above peakFrom (40%) AND below peakTo (60% Pushing)!
+	const safeLo = peakFrom + Math.min(30, peakSpan * (precisionSensitive ? 0.26 : 0.22));
+	const safeHi = peakTo - Math.min(36, peakSpan * 0.28);
+	const targetMin = peakFrom + peakSpan * 0.48;
 
 	const resolveStrain = (it, primarySkill) => {
 		if (typeof it.strainShare === "number" && Number.isFinite(it.strainShare)) {
@@ -5770,15 +5799,25 @@ function buildOptimalSchedule(data, config) {
 		return m;
 	};
 
-	// Build candidate pool STRICTLY from tested, non-outdated, positive-XP Pass maps (plays >= 1), deducting 24h c24 Mindblock usage
+	// Build candidate pool STRICTLY from tested, non-outdated, rate-unlocked, positive-XP Pass maps (plays >= 1)
+	// Note: RT ("Right Thumb") is purely a 7K center-lane Layout mod and does NOT reduce Mindblock; deduct full 24h c24 plays!
 	const pool = [];
 	const seenKey = new Set();
 	let c24TrimmedMaps = 0;
 	let focusShortFiltered = 0;
+	const rateLockedBids = new Set();
 	for (const sk of chosenSkills) {
 		const isImmune = data.immuneSet.has(sk);
-		const rawCands = (data.rankings[sk] || [])
-			.filter((it) => it.plays >= 1 && !it.outdated && (useMedian ? it.medXp : it.peakXp) > 0)
+		const allTested = (data.rankings[sk] || [])
+			.filter((it) => it.plays >= 1 && !it.outdated && (useMedian ? it.medXp : it.peakXp) > 0);
+		const rawCands = allTested
+			.filter((it) => {
+				if (!spIsRateUnlocked(it.rate, rateBounds)) {
+					rateLockedBids.add(it.bid);
+					return false;
+				}
+				return true;
+			})
 			.sort((a, b) => (useMedian ? b.medXpm * computeSkillMechMult(sk, b) - a.medXpm * computeSkillMechMult(sk, a) : b.peakXpm - a.peakXpm));
 		const seenBid = new Set();
 		const restedBackups = [];
@@ -5790,9 +5829,8 @@ function buildOptimalSchedule(data, config) {
 				continue;
 			}
 			seenBid.add(it.bid);
-			const finalMods = (!isImmune && canUseRT)
-				? normalizeMods(it.rawMods, true)
-				: normalizeMods(it.rawMods, false);
+			rateLockedBids.delete(it.bid); // map has an unlocked tested rate, not skipped!
+			const finalMods = normalizeMods(it.rawMods);
 			const key = `${sk}|${it.bid}|${it.rate}|${finalMods}`;
 			if (seenKey.has(key)) continue;
 
@@ -5801,11 +5839,11 @@ function buildOptimalSchedule(data, config) {
 				? maxPerMapMemory
 				: isImmune
 					? maxPerMapImmune
-					: (canUseRT ? maxPerMapNonImmune : Math.min(3, maxPerMapNonImmune));
+					: maxPerMapNonImmune;
 			const scaledCap = Math.max(1, Math.round(baseCap * durScale));
 			let cap = scaledCap;
 			if (!isImmune && sk !== "memory") {
-				const usedPenalty = canUseRT ? Math.floor(Number(it.c24 || 0) * 0.65) : Number(it.c24NoRt || it.c24 || 0);
+				const usedPenalty = Number(it.c24 || 0);
 				if (usedPenalty > 0) c24TrimmedMaps++;
 				cap = Math.max(0, scaledCap - usedPenalty);
 				if (it.tailDecaying) cap = Math.min(cap, 2);
@@ -5846,9 +5884,9 @@ function buildOptimalSchedule(data, config) {
 			seenKey.add(key);
 			pool.push(candEntry);
 			addedForSk++;
-			if (seenBid.size >= 34) break;
+			if (seenBid.size >= 44) break;
 		}
-		// Fallback if every single map of this skill was played heavily today: allow top 3 least-fatigued maps for 1 light RT run
+		// Fallback if every single unlocked map of this skill was played heavily today: allow top 3 least-fatigued maps for 1 light run
 		if (addedForSk === 0 && restedBackups.length > 0) {
 			restedBackups.sort((a, b) => (a.c24 - b.c24) || (b.baseXp - a.baseXp));
 			for (const fb of restedBackups.slice(0, 3)) {
@@ -5859,6 +5897,7 @@ function buildOptimalSchedule(data, config) {
 			}
 		}
 	}
+	const rateLockedSkipped = rateLockedBids.size;
 
 	// Real Physical Warming Helpers & High-XP Cooling Helpers (strictly plays >= 1, !outdated, medXp > 0)
 	let warmerCount = pool.filter((p) => p.strainPerMin >= 0.10).length;
@@ -5872,10 +5911,11 @@ function buildOptimalSchedule(data, config) {
 			const srcImm = data.immuneSet.has(srcSk);
 			for (const it of arr) {
 				if (!(it.plays >= 1 && !it.outdated && it.medXp > 0)) continue;
+				if (!spIsRateUnlocked(it.rate, rateBounds)) continue;
 				if (!srcImm && Number(it.c24 || 0) >= maxPerMapNonImmune) continue;
 				const st = resolveStrain(it, srcSk);
-				if (st.strainPerMin <= -0.18) {
-					coolCandidates.push({ srcSk, it, st, rankScore: it.medXpm * Math.min(1.5, Math.abs(st.strainPerMin) + 0.5) * (srcImm ? 1.25 : 0.85) });
+				if (st.strainPerMin <= -0.14) {
+					coolCandidates.push({ srcSk, it, st, rankScore: it.medXpm * Math.min(1.6, Math.abs(st.strainPerMin) + 0.55) * (srcImm ? 1.3 : 0.85) });
 				}
 			}
 		}
@@ -5885,10 +5925,10 @@ function buildOptimalSchedule(data, config) {
 			if (seenCool.has(it.bid)) continue;
 			seenCool.add(it.bid);
 			const isImm = data.immuneSet.has(srcSk);
-			const finalMods = (!isImm && canUseRT) ? normalizeMods(it.rawMods, true) : normalizeMods(it.rawMods, false);
+			const finalMods = normalizeMods(it.rawMods);
 			const remCoolCap = isImm
 				? Math.max(2, Math.round(Math.max(12, maxPerMapImmune) * durScale))
-				: Math.max(1, Math.round(maxPerMapNonImmune * durScale) - Math.floor(Number(it.c24 || 0) * 0.65));
+				: Math.max(1, Math.round(maxPerMapNonImmune * durScale) - Number(it.c24 || 0));
 			pool.push({
 				skill: `降温(${SKILL_SHORT[srcSk]?.[0] || srcSk})`,
 				isImmune: isImm,
@@ -5928,6 +5968,7 @@ function buildOptimalSchedule(data, config) {
 		for (const [srcSk, arr] of heatSources) {
 			for (const it of arr) {
 				if (!(it.plays >= 1 && !it.outdated && it.medXp > 0)) continue;
+				if (!spIsRateUnlocked(it.rate, rateBounds)) continue;
 				const st = resolveStrain(it, srcSk);
 				if (st.strainPerMin >= 0.14) {
 					heatCandidates.push({
@@ -5944,6 +5985,7 @@ function buildOptimalSchedule(data, config) {
 			for (const [srcSk, arr] of heatSources) {
 				for (const it of arr) {
 					if (!(it.plays >= 1 && !it.outdated && it.medXp > 0)) continue;
+					if (!spIsRateUnlocked(it.rate, rateBounds)) continue;
 					const st = resolveStrain(it, srcSk);
 					if (st.strainPerMin > 0.02) {
 						heatCandidates.push({
@@ -6030,9 +6072,9 @@ function buildOptimalSchedule(data, config) {
 	function effectiveDecayForSkill(sk, item, priorUses) {
 		if (sk === "memory") return Math.max(0.25, 1 - priorUses * 0.12);
 		if (data.immuneSet.has(sk)) return 1.0;
+		// RT ("Right Thumb") does NOT mitigate Mindblock in 7K; all non-immune plays share the unified 24h decay curve
 		const totalPlays = Number(item.c24 || 0) + priorUses;
-		if (item.mods.includes("RT")) return totalPlays <= 1 ? 1.0 : Math.max(0.18, Math.pow(0.89, totalPlays - 1));
-		return totalPlays <= 1 ? 1.0 : Math.max(0.10, Math.pow(0.70, totalPlays - 1));
+		return totalPlays <= 1 ? 1.0 : Math.max(0.12, Math.pow(0.75, totalPlays - 1));
 	}
 
 	function effectiveDecay(item, priorUses) {
@@ -6052,7 +6094,7 @@ function buildOptimalSchedule(data, config) {
 		const added = [];
 		for (const isk of immSkills) {
 			const arr = (data.rankings[isk] || [])
-				.filter((it) => it.plays >= 1 && !it.outdated && it.medXp > 0)
+				.filter((it) => it.plays >= 1 && !it.outdated && it.medXp > 0 && spIsRateUnlocked(it.rate, rateBounds))
 				.sort((a, b) => {
 					const coA = chosenSkills.reduce((s, k) => s + Number(a.medGains?.[k] || 0), 0);
 					const coB = chosenSkills.reduce((s, k) => s + Number(b.medGains?.[k] || 0), 0);
@@ -6105,15 +6147,17 @@ function buildOptimalSchedule(data, config) {
 		const minTime = Math.min(...chosenSkills.map((s) => skillTimeSpent[s]));
 		const uniqueSoFar = mapUses.size;
 
-		// Closed-loop Peak regime flags (asymmetric: aggressively guard against Cold!)
+		// Symmetric Closed-Loop Peak Regime Flags: guard BOTH Cold (<40%) AND Pushing (>60%)!
 		const isCold = keepPeakWarmup && simMin < peakFrom;
 		const needWarm = keepPeakWarmup && simMin < safeLo;
 		const driftWarm = keepPeakWarmup && simMin < safeLo + 10;
 		const isOverHot = keepPeakWarmup && simMin > peakTo;
 		const needCool = keepPeakWarmup && simMin > safeHi;
+		const driftCool = keepPeakWarmup && simMin > safeHi - 10;
 
-		// Last 12% of playlist: steer gently back to >= safeLo + 8 so looping never drifts colder!
-		const endLoopGuard = keepPeakWarmup && totalSec >= budgetSec * 0.86 && simMin < safeLo + 12;
+		// Last 14% of playlist: steer gently toward center band [safeLo+6, safeHi-6] so looping drifts neither Cold nor Pushing!
+		const endLoopGuard = keepPeakWarmup && totalSec >= budgetSec * 0.86 && simMin < safeLo + 6;
+		const endLoopCoolGuard = keepPeakWarmup && totalSec >= budgetSec * 0.86 && simMin > safeHi - 6;
 
 		let best = null;
 		let bestScore = -1;
@@ -6124,7 +6168,7 @@ function buildOptimalSchedule(data, config) {
 			if (used >= item.cap) continue;
 
 			if (item.isHelper) {
-				if (item.helperType === "cool" && !(needCool || isOverHot)) continue;
+				if (item.helperType === "cool" && !(isOverHot || needCool || driftCool || endLoopCoolGuard)) continue;
 				if (item.helperType === "heat" && !(isCold || needWarm || driftWarm || endLoopGuard)) continue;
 				if (item.helperType === "pad" && !phase2Active) continue;
 			}
@@ -6135,12 +6179,12 @@ function buildOptimalSchedule(data, config) {
 			const nextMin = step.nextMin;
 			const dMin = step.deltaMin;
 
-			// Helper base score rises sharply when genuinely needed so primary cooling maps CANNOT override warm-up!
+			// Helper base score rises symmetrically when approaching Cold OR Pushing guardrails
 			const helperBase = item.helperType === "heat"
-				? (isCold ? 1.35 : needWarm ? 1.15 : endLoopGuard ? 0.95 : 0.62)
+				? (isCold ? 1.35 : needWarm ? 1.15 : endLoopGuard ? 0.92 : 0.58)
 				: item.helperType === "pad"
 					? (0.78 * (item.mechMult || 1))
-					: (isOverHot ? 1.30 : needCool ? 1.05 : 0.55);
+					: (isOverHot ? 1.45 : needCool ? 1.25 : endLoopCoolGuard ? 1.05 : 0.72);
 
 			const normXpm = item.isHelper
 				? helperBase * decay
@@ -6180,28 +6224,33 @@ function buildOptimalSchedule(data, config) {
 					else warmupFactor = 0.01;
 				} else if (isOverHot) {
 					// Pushing / Fatigued: strongly demand cooling!
-					if (dMin < -0.35) warmupFactor = 4.5 + Math.min(3.0, Math.abs(dMin) * 1.2);
-					else if (dMin < 0) warmupFactor = 2.2;
-					else warmupFactor = 0.008;
-				} else if (needCool) {
-					// Inside Peak but above safeHi: glide smoothly down!
-					if (dMin < -0.35) warmupFactor = 3.4 + Math.min(2.0, Math.abs(dMin) * 0.9);
-					else if (dMin < 0) warmupFactor = 2.0;
-					else if (nextMin <= peakTo - 4) warmupFactor = 0.22;
-					else warmupFactor = 0.015;
+					if (dMin < -0.30) warmupFactor = 5.0 + Math.min(3.2, Math.abs(dMin) * 1.4);
+					else if (dMin < 0) warmupFactor = 2.6;
+					else warmupFactor = 0.005;
+				} else if (needCool || endLoopCoolGuard) {
+					// Inside Peak but above safeHi (approaching 60% Pushing): proactively glide back down to center!
+					if (dMin < -0.25) warmupFactor = 4.2 + Math.min(2.4, Math.abs(dMin) * 1.1);
+					else if (dMin < 0) warmupFactor = 2.4;
+					else if (nextMin <= peakTo - 12) warmupFactor = 0.14;
+					else warmupFactor = 0.006;
+				} else if (driftCool) {
+					// Approaching upper guardrail: gently prefer cooling/neutral maps before ever touching safeHi
+					if (dMin < 0) warmupFactor = 2.2;
+					else if (nextMin <= safeHi) warmupFactor = 0.85;
+					else warmupFactor = 0.12;
 				} else {
 					// Inside safe Peak belly [safeLo, safeHi]: full XP priority with gentle centering!
 					if (nextMin < peakFrom) {
 						warmupFactor = 0.01;
-					} else if (nextMin > SP_FATIGUE_FROM) {
-						warmupFactor = 0.01;
+					} else if (nextMin > peakTo - 8) {
+						warmupFactor = 0.008;
 					} else if (nextMin >= safeLo && nextMin <= safeHi) {
 						const distNorm = Math.abs(nextMin - targetMin) / Math.max(12, peakSpan * 0.5);
 						warmupFactor = 1.85 - distNorm * 0.45; // 1.40 .. 1.85 inside safe belly
-					} else if (nextMin >= peakFrom && nextMin <= peakTo) {
-						warmupFactor = 1.05; // still in Peak, gently approaching guardrail
+					} else if (nextMin >= peakFrom && nextMin <= peakTo - 8) {
+						warmupFactor = 0.88;
 					} else {
-						warmupFactor = 0.12;
+						warmupFactor = 0.08;
 					}
 				}
 			}
@@ -6237,22 +6286,23 @@ function buildOptimalSchedule(data, config) {
 		let rep = Math.max(1, Math.min(maxSlotRep, Math.round(targetSlotSec / Math.max(30, item.effDur))));
 		const remCap = Math.max(1, item.cap - usedBefore);
 		rep = Math.min(rep, remCap);
-		if (!item.isImmune && !item.mods.includes("RT")) rep = Math.min(rep, 2);
+		if (!item.isImmune) rep = Math.min(rep, 2);
 		while (rep > 1 && totalSec + item.effDur * rep > budgetSec + item.effDur * 0.5) rep--;
 
-		// Multi-Repeat Strained-Minutes Lookahead Guard: never let a repeat block breach Cold or Pushing!
+		// Multi-Repeat Strained-Minutes Lookahead Guard: never let a repeat block breach Cold OR Pushing (<60%)!
 		if (keepPeakWarmup && rep > 1) {
 			const durMin = Math.max(0.25, item.rawEffDur / 60);
+			const upperWall = Math.min(peakTo - 12, safeHi + 4);
 			while (rep > 1) {
 				let probeMin = simMin;
 				let safe = true;
 				for (let r = 0; r < rep; r++) {
 					probeMin = stepWarmupMinutes(probeMin, item.strainShare, durMin, gapMin, shape, warmGenes).nextMin;
-					if (simMin >= peakFrom && probeMin < Math.max(peakFrom + 6, safeLo - 8)) { safe = false; break; }
-					if (simMin <= peakTo && probeMin > peakTo - 4) { safe = false; break; }
-					// If we were warming up from Cold, stop repeating helper once comfortably above safeLo + 12!
-					if (item.isHelper && item.helperType === "heat" && probeMin >= safeLo + 16 && r >= 1) { safe = false; break; }
-					if (item.isHelper && item.helperType === "cool" && probeMin <= safeHi - 16 && r >= 1) { safe = false; break; }
+					if (simMin >= peakFrom && probeMin < Math.max(peakFrom + 6, safeLo - 6)) { safe = false; break; }
+					if (simMin <= peakTo && probeMin > upperWall) { safe = false; break; }
+					// Stop repeating helpers as soon as we return comfortably toward center targetMin!
+					if (item.isHelper && item.helperType === "heat" && probeMin >= Math.min(targetMin, safeLo + 12) && r >= 1) { safe = false; break; }
+					if (item.isHelper && item.helperType === "cool" && probeMin <= Math.max(targetMin, safeHi - 12) && r >= 1) { safe = false; break; }
 				}
 				if (safe) break;
 				rep--;
@@ -6379,6 +6429,8 @@ function buildOptimalSchedule(data, config) {
 		focusShortFiltered,
 		paddedImmuneSec,
 		paddedImmuneRuns,
+		rateBounds,
+		rateLockedSkipped,
 	};
 }
 
@@ -6437,11 +6489,14 @@ function evaluatePlaylistPassFail(playlist, passStats, livePred, thermalCtx = nu
 		const simPred = chart ? simulateChartPass(chart, rate, mods, effCharSkills, empCaps) : null;
 		const physPred = effSr > 0 ? predictPassAndAcc6D(feat, mods, passStats) : null;
 		const driftNote = driftEval.hasRisk ? ` · 长曲漂移(>${fmtTime(focusDrift.driftHoldSec)})` : "";
+		const rateLockNote = thermalCtx?.rateBounds?.restricted && !spIsRateUnlocked(rate, thermalCtx.rateBounds)
+			? ` · ⚠️倍速未解锁(当前${thermalCtx.rateBounds.minRate.toFixed(2)}x–${thermalCtx.rateBounds.maxRate.toFixed(2)}x)`
+			: "";
 		const thNote = (thermalDemanding
 			? (slotFatXp < 0.98
 				? ` · 疲劳发挥${Math.round(slotStrength * 100)}%/物理XP×${Math.round(slotFatXp * 100)}%`
 				: ` · 冷手发挥${Math.round(slotStrength * 100)}%`)
-			: "") + driftNote;
+			: "") + driftNote + rateLockNote;
 
 		let status = "unknown";
 		let verdict = "暂无实测数据";
@@ -7541,7 +7596,6 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 	const [targets, setTargets] = React.useState(() => defaultTargets.filter((s) => data.skills.includes(s)));
 	const initHours = [4, 8, 12, 24].includes(Number(refreshCfg?.defaultPlanHours)) ? Number(refreshCfg.defaultPlanHours) : 12;
 	const [hours, setHours] = React.useState(initHours);
-	const [autoRT, setAutoRT] = React.useState(refreshCfg?.defaultAutoRT !== false);
 	const [keepPeak, setKeepPeak] = React.useState(refreshCfg?.defaultKeepPeak !== false);
 	const [minMaps, setMinMaps] = React.useState(10);
 	const [maxNonImm, setMaxNonImm] = React.useState([3, 6, 8].includes(Number(refreshCfg?.defaultMaxNonImm)) ? Number(refreshCfg.defaultMaxNonImm) : 6);
@@ -7582,18 +7636,19 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 		setNote(null);
 	};
 
+	const rateBounds = React.useMemo(() => spUnlockedRateBounds(data), [data]);
+
 	const plan = React.useMemo(
 		() => buildOptimalSchedule(data, {
 			targetSkills: targets,
 			hours,
-			autoRT,
 			keepPeakWarmup: keepPeak,
 			minUniqueMaps: minMaps,
 			maxPerMapNonImmune: maxNonImm,
 			maxPerMapImmune: maxImm,
 			useMedian: true,
 		}),
-		[data, targets, hours, autoRT, keepPeak, minMaps, maxNonImm, maxImm],
+		[data, targets, hours, keepPeak, minMaps, maxNonImm, maxImm],
 	);
 
 	const doSave = async () => {
@@ -7704,7 +7759,7 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 						{ className: "skill-grid" },
 						data.skills.map((sk) => {
 							const isImm = data.immuneSet.has(sk);
-							const validCnt = (data.rankings[sk] || []).filter((it) => it.plays >= 1 && !it.outdated && it.medXp > 0).length;
+							const validCnt = (data.rankings[sk] || []).filter((it) => it.plays >= 1 && !it.outdated && it.medXp > 0 && spIsRateUnlocked(it.rate, rateBounds)).length;
 							const [en, zh] = SKILL_SHORT[sk] || [sk, ""];
 							const skObj = data.skillDetails?.[sk];
 							const etTip = skObj && (skObj.level > 0 || skObj.prestige > 0) ? ` · ${spEtTierInfo(spEffectiveLevelOf(skObj)).shortLabel}` : "";
@@ -7734,13 +7789,18 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 							{ className: "ctrl-row" },
 							h(
 								"button",
-								{ className: `btn btn-xs ${keepPeak ? "btn-active" : ""}`, onClick: () => setKeepPeak((v) => !v), title: "自动穿插升温/降温谱面，使 Warm-up 稳定在 40%~60% Peak 区间" },
+								{ className: `btn btn-xs ${keepPeak ? "btn-active" : ""}`, onClick: () => setKeepPeak((v) => !v), title: "对称闭环控温：自动穿插升温与降温谱面，将热身锁定在 40%~60% 中心腹地，防冷手亦防 Pushing" },
 								keepPeak ? "Peak 恒温: 开" : "Peak 恒温: 关",
 							),
 							h(
-								"button",
-								{ className: `btn btn-xs ${autoRT ? "btn-active" : ""}`, onClick: () => setAutoRT((v) => !v), title: "对受 Mindblock 衰减影响的 7K 谱面自动挂载 RT 随机轨道缓释衰减" },
-								autoRT ? "自动 RT: 开" : "自动 RT: 关",
+								"span",
+								{
+									className: `pill ${rateBounds.restricted ? "pill-risk" : "pill-pass"}`,
+									title: rateBounds.known
+										? `基于官方 Speed 解锁公式 (P${rateBounds.prestige} + U${rateBounds.upgrades} = ${rateBounds.steps} 档 × ±0.05x)，自动拦截未解锁倍速`
+										: "当前未同步 Speed 升级数，默认按全范围 0.50x–1.50x 排程",
+								},
+								`倍速 ${rateBounds.minRate.toFixed(2)}x–${rateBounds.maxRate.toFixed(2)}x`,
 							),
 						),
 					),
@@ -7829,16 +7889,16 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 					title: `基于官方 strained-minutes 模型（Peak 区间 ${plan.peakRange?.[0] ?? 15}m~${plan.peakRange?.[1] ?? 180}m，当前模拟范围 ${Math.round((plan.minBar ?? 0.5) * 100)}% ~ ${Math.round((plan.maxBar ?? 0.5) * 100)}%，冷手局数 ${plan.coldRuns || 0}）`,
 				},
 				h("span", { className: "metric-k" }, "Peak 保持率"),
-				h("span", { className: `metric-v ${(plan.coldRuns || 0) > 0 ? "v-rose" : "v-gold"}` }, `${Math.round(plan.peakRatio * 100)}%`),
+				h("span", { className: `metric-v ${(plan.coldRuns || 0) > 0 || (plan.hotRuns || 0) > 0 ? "v-rose" : "v-gold"}` }, `${Math.round(plan.peakRatio * 100)}%`),
 			),
 			h(
 				"div",
 				{
 					className: "metric-item",
-					title: `模拟热身条范围：起 ${Math.round((plan.startBar ?? 0.5) * 100)}% → 终 ${Math.round((plan.endBar ?? 0.5) * 100)}%（最低 ${Math.round((plan.minBar ?? 0.5) * 100)}% / 最高 ${Math.round((plan.maxBar ?? 0.5) * 100)}%）`,
+					title: `模拟热身条范围：起 ${Math.round((plan.startBar ?? 0.5) * 100)}% → 终 ${Math.round((plan.endBar ?? 0.5) * 100)}%（最低 ${Math.round((plan.minBar ?? 0.5) * 100)}% / 最高 ${Math.round((plan.maxBar ?? 0.5) * 100)}%，冷手 ${plan.coldRuns || 0} 局 / Pushing+ ${plan.hotRuns || 0} 局）`,
 				},
 				h("span", { className: "metric-k" }, "热身波动"),
-				h("span", { className: `metric-v ${(plan.minBar ?? 0.5) < 0.40 ? "v-rose" : "v-mint"}` }, `${Math.round((plan.minBar ?? 0.5) * 100)}%–${Math.round((plan.maxBar ?? 0.5) * 100)}%`),
+				h("span", { className: `metric-v ${(plan.minBar ?? 0.5) < 0.40 || (plan.maxBar ?? 0.5) > 0.60 ? "v-rose" : "v-mint"}` }, `${Math.round((plan.minBar ?? 0.5) * 100)}%–${Math.round((plan.maxBar ?? 0.5) * 100)}%`),
 			),
 			topSkillGains.map(([sk, v, isPrimary]) =>
 				h(
@@ -7855,11 +7915,12 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 				deckOpen ? "收起参数" : "展开参数",
 			),
 		),
-		((targets.includes("accuracy") || targets.includes("focus")) || plan.paddedImmuneSec > 0 || plan.c24TrimmedMaps > 0) &&
+		((targets.includes("accuracy") || targets.includes("focus")) || plan.paddedImmuneSec > 0 || plan.c24TrimmedMaps > 0 || rateBounds.restricted) &&
 			h(
 				"div",
 				{ className: "mech-hint-strip" },
 				h("span", { className: "sdot sdot-mb" }),
+				rateBounds.restricted && h("span", { style: { color: "#fde047" } }, `Speed 转生倍速门禁：当前仅解锁 ${rateBounds.minRate.toFixed(2)}x–${rateBounds.maxRate.toFixed(2)}x (P${rateBounds.prestige}+U${rateBounds.upgrades})${plan.rateLockedSkipped > 0 ? `，已自动避开 ${plan.rateLockedSkipped} 首超限谱面` : ""} · `),
 				targets.includes("focus") && h("span", null, `Focus 专项：仅在曲长 >${fmtTime(plan.focusHoldSec || 110)} 后产生偏移收益，已自动优选长曲稳态区${plan.focusShortFiltered > 0 ? `（剔除 ${plan.focusShortFiltered} 首过短临崖图）` : ""}`),
 				targets.includes("accuracy") && h("span", null, `${targets.includes("focus") ? " · " : ""}Acc 专项：锁定高腹地 Peak (100% 发挥) 守护 99.5% 阈值并保留高准 HR×1.1 加成`),
 				plan.c24TrimmedMaps > 0 && h("span", { style: { color: "var(--gold)" } }, ` · 已按近24h游玩扣减 ${plan.c24TrimmedMaps} 张衰减配额`),
@@ -7967,6 +8028,8 @@ function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) 
 		if (gemSkill !== "all" && !(data?.skills || []).includes(gemSkill)) setGemSkill("all");
 	}, [data?.ruleset, data?.skills, gemSkill]);
 
+	const rateBounds = React.useMemo(() => spUnlockedRateBounds(data), [data?.liveProfile?.skills?.speed, data?.skillDetails?.speed]);
+
 	const list = React.useMemo(
 		() => rawList.map((m) => {
 			const meta = metaCache.get(m.bid);
@@ -7975,17 +8038,17 @@ function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) 
 			const lnRatio = Number(meta?.lnRatio ?? m.lnRatio ?? 0);
 			const objects = Number(meta?.objects ?? m.objects ?? 0);
 			const bpm = Number(meta?.bpm ?? m.bpm ?? 0);
-			const rec = recommendNewMapRate({ bid: m.bid, dur, sr, lnRatio, objects, bpm }, data?.passStats);
+			const rec = recommendNewMapRate({ bid: m.bid, dur, sr, lnRatio, objects, bpm }, data?.passStats, { rateBounds });
 			return { ...m, sr, dur, lnRatio, objects, bpm, ...rec };
 		}),
-		[rawList, data?.passStats, chartVersion],
+		[rawList, data?.passStats, rateBounds, chartVersion],
 	);
 
 	const isGemsView = subView === "gems";
 	const gemPool = React.useMemo(() => {
 		if (!isGemsView || !data) return null;
 		return buildUnplayedGemPool(data, 5);
-	}, [isGemsView, data?.passStats, data?.playedBidCounts, data?.skillDetails, chartVersion]);
+	}, [isGemsView, data?.passStats, data?.playedBidCounts, data?.skillDetails, rateBounds, chartVersion]);
 
 	const gemsRes = React.useMemo(() => {
 		if (!isGemsView) return { items: [], totalUnplayed: 0, totalModeled: 0 };
@@ -8764,6 +8827,7 @@ function PassCheckTab({ data, chartVersion }) {
 			xpPace: data?.xpPace || null,
 			avgPhysLv,
 			focusDrift,
+			rateBounds: spUnlockedRateBounds(data),
 		};
 	}, [data]);
 
@@ -8970,7 +9034,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h("span", { className: "brand-pip" }),
 				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.9.1"),
+				h("span", { className: "badge badge-new" }, "v2.10.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -8991,8 +9055,8 @@ function GuideModal({ onClose }) {
 					h(
 						"div",
 						{ className: "guide-item" },
-						h("b", null, "Peak 智能编排 & Acc/Focus 防衰减引擎（7K 专属）"),
-						h("span", null, "专为 7K Mania 打造：基于官方 0–420m 热身曲线与 played.js 底层公式，针对 Focus（>driftHoldSec 有效产 XP 窗口）与 Accuracy（99.5% 阈值 + HR×1.1 + 100% 高腹地恒温）专项排程；自动扣减近 24h 已刷 c24 配额、隔离临崖 0XP 图，并在短池时自动补齐免疫副产图防循环死刷。"),
+						h("b", null, "Peak 智能编排 · Speed 倍速门禁 & 防 Pushing 控温（7K 专属）"),
+						h("span", null, "专为 7K Mania 打造：严格同步官方 Speed 倍速解锁公式（转生数 + 升级数 × ±0.05x），自动拦截未解锁倍速；对称闭环控温锁定 40%–60% 中心腹地（防冷手亦防 Pushing）；已核实 7K 的 RT 仅为 Right Thumb 布局选项不抗 Mindblock，防衰减全程依靠 24h 配额扣减、多图轮换与免疫副产补齐。"),
 					),
 					h(
 						"div",
@@ -12035,14 +12099,8 @@ function SettingsTab({ refreshCfg, chartStats, onUpdateRefreshCfg, onRebuildChar
 					h(
 						"div",
 						{ className: "setting-item" },
-						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "默认启用 Peak 恒温闭环"), h("span", { className: "setting-desc" }, "自动交替穿插物理升温图与慢速/非物理降温图，将热身锁定在 40%–60%")),
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "默认启用 Peak 对称恒温闭环"), h("span", { className: "setting-desc" }, "自动交替穿插物理升温图与慢速/非物理降温图，将热身锚定在 40%–60% 中心腹地，防冷手亦防 Pushing")),
 						renderSwitch(refreshCfg.defaultKeepPeak !== false, () => onUpdateRefreshCfg({ defaultKeepPeak: refreshCfg.defaultKeepPeak === false })),
-					),
-					h(
-						"div",
-						{ className: "setting-item" },
-						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "7K 默认自动补 RT（抗 Mindblock）"), h("span", { className: "setting-desc" }, "对受 Mindblock 衰减影响的 7K 技能谱面自动附加 Random Mod")),
-						renderSwitch(refreshCfg.defaultAutoRT !== false, () => onUpdateRefreshCfg({ defaultAutoRT: refreshCfg.defaultAutoRT === false })),
 					),
 					h(
 						"div",
@@ -12345,7 +12403,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 						"div",
 						{ className: "brand-row" },
 						h("h1", { className: "brand-name" }, h("span", { className: "brand-pip" }), "SkillPilot"),
-						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.9"),
+						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.10"),
 					),
 					data &&
 						h(
@@ -13383,7 +13441,7 @@ export const mount = (meta, host) => {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v2.9.1 ready — 7K Mania Exclusive · Zero-Stutter Gem Cache + Targeted Acc/Focus Peak Engine (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v2.10.0 ready — 7K Mania Exclusive · Speed Rate Gate + Anti-Pushing Peak Engine + RT Truth (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {

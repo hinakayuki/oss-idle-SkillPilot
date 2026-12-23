@@ -4,9 +4,9 @@
 
 **专为 `oss!idle`（7K Mania 专属）打造的原生黑曜石玫红战术挂机与冲榜控制台**
 
-[![Release](https://img.shields.io/badge/release-v2.9.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.10.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
 [![Auto Release CI](https://img.shields.io/github/actions/workflow/status/hinakayuki/oss-idle-SkillPilot/release.yml?branch=main&style=flat-square&label=CI%20%2F%20Release&color=10b981)](https://github.com/hinakayuki/oss-idle-SkillPilot/actions/workflows/release.yml)
-[![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#三大分区与八大战术版块)
+[![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#四大分区与九大战术版块)
 [![AST Safety](https://img.shields.io/badge/addonRules%20AST-0%20violations-38bdf8?style=flat-square)](#核心底层引擎特性)
 
 [**📦 下载最新完整包 (ZIP)**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/SkillPilot-latest.zip) · [**⚡ 单文件直链 (`addon.js`)**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/addon.js) · [**🖼️ 实机运行截图**](#实机运行预览) · [**🚀 30 秒安装指南**](#快速安装与更新)
@@ -17,7 +17,7 @@
 
 ## 简介
 
-**SkillPilot (`v2.9.1` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9.0` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），内置针对 **`Accuracy`（99.5% `yt` 阈值守护 + `HR×1.1` 协同 + 100% 高腹地恒温）** 与 **`Focus`（`>driftHoldSec` 有效产 XP 窗口筛选）** 的**防衰减 / 防循环死刷 Peak 排程引擎**，同时提供 **挂机哨兵后台巡检提醒**、**未打曲库「宝藏粮图」二阶段秒级物理挖掘器**、**等比 SVG 单局 XP 柱图 & 30 天实力演进时间轴**、**四张可拖拽常驻 HUD 悬浮窗**、**5×2 对称 7K 基因环切树模拟器** 与 **全局配置 JSON 迁移**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
+**SkillPilot (`v2.10.0` · 7K Mania Exclusive)** 是一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。自 `v2.9+` 起全面框定锁定 **`mania7k`**（从 SQLite 主外键层彻底隔离跨模式成绩干扰），`v2.10.0` 进一步接入 **官方 Speed 转生倍速解锁门禁（`(prestige + upgrades) × ±0.05x`）**、**防冷手且防 Pushing 的对称 Peak 闭环控温引擎**、**7K `RT`（`Right Thumb` 布局选项不抗 Mindblock）真实机制纠偏**，以及 **监控页零卡顿单谱缓存**，**100% 通过官方 `addonRules` AST 安全校验（`0` 违规）**。
 
 ---
 
@@ -54,13 +54,13 @@
 
 ---
 
-## 三大分区与八大战术版块
+## 四大分区与九大战术版块
 
 ### 1. 挂机与歌单
 | 版块 | 核心能力 |
 | :--- | :--- |
-| **Peak 智能编排** | 基于官方 `0–420m` 曲线与 `played.js` 公式编排 `4 / 8 / 12 / 24h` 恒温歌单：**专项适配 `Focus`（仅选 `>driftHoldSec` 有效产 XP 区间长曲）与 `Accuracy`（高腹地 `100%` 热身守护 `99.5%` 门槛 + `HR×1.1` 优选）**；自动扣减近 24h 已刷 `c24` 配额、隔离临崖 0XP 图，并在非免疫池不足时自动补齐免疫副产图防循环死刷。 |
-| **歌单体检预测** | 支持体检 **当前实时播放队列** 及任意已保存歌单；融合自校准血条模拟、序列热身 `fR` 折损与 `Focus` 长曲漂移检测，逐行展示通关百分比、最低血量与风险标签。 |
+| **Peak 智能编排** | 基于官方 `0–420m` 曲线与 `played.js` 公式编排 `4 / 8 / 12 / 24h` 恒温歌单：接入 **Speed 转生倍速解锁门禁**（自动拦截未解锁倍速并平滑降级至已解锁实测倍速）与 **防冷手且防 Pushing 对称闭环控温**（锁定 `40%–60%` 中心腹地）；专项适配 `Focus`（仅选 `>driftHoldSec` 有效产 XP 区间长曲）与 `Accuracy`（高腹地 `100%` 热身守护 `99.5%` 门槛 + `HR×1.1` 优选）；已纠偏 7K `RT`（`Right Thumb` 布局选项不抗 Mindblock），全程依赖真实 24h `c24` 配额扣减、多图轮换与免疫副产补齐。 |
+| **歌单体检预测** | 支持体检 **当前实时播放队列** 及任意已保存歌单；融合自校准血条模拟、序列热身 `fR` 折损、`Focus` 长曲漂移检测与 **`⚠️ 倍速未解锁` 预警**，逐行展示通关百分比、最低血量与风险标签。 |
 | **歌单库与分享码** | 内含 `本地歌单库`、`Base64 导入 / 导出`、`历史备份箱` 三大视图；支持单曲重复次数透视、`SPPL1:` 分享码跨玩家互通与一键冷启动克隆还原。 |
 
 ### 2. 实力与冲榜
@@ -92,7 +92,7 @@
    - **单击胶囊** 或按快捷键 **`Ctrl + Shift + K`** 呼出/收起控制台（按 **`Esc`** 快速关闭）；
    - **按住拖拽** 可自由调整上下高度与左/右贴边位置，移开鼠标自动半缩进不挡视野；
    - 点击控制台右上角 **`? 帮助`** 可随时查阅内置完整交互指南。
-3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.9`。
+3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.10`。
 
 <details>
 <summary><b>💡 写入的新歌单如何 100% 稳定加载？（冷启动歌单生效三步曲）</b></summary>
