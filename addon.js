@@ -1,4 +1,4 @@
-// SkillPilot 2.14.0 (7K Mania Exclusive · Acc+Focus Synergy, Long-Horizon Peak Engine & Official Lv.100+ Prestige Advisor)
+// SkillPilot 3.0.0 (7K Mania Exclusive · CHRONO-7 Flight Deck UI/UX Overhaul)
 // Upgrades:
 //  - Scheme-B UI De-Clutter: single-line metric bars (folds banners into compact hover chips), de-pillified tabular skill cells, 8->7 col slimming, short-verb buttons & airy row spacing
 //  - Exact Live PP Calibration: eliminates fake HR/EZ SR distortion in live PP & back-solves exact rosu-pp Star Rating per (bid, rate, mods) from SQLite history
@@ -2258,7 +2258,7 @@ async function loadNativePlaylists(characterId, ruleset, host, recentBids = []) 
 
 	// Detect currently active playlist from live dock queue (groupKey "p{id}") first, then host state or recent play sequence
 	let activeId = null;
-	let activeSource = "fallback";
+	let activeSource = "none";
 	try {
 		const liveQ = readLiveQueueReadOnly(ruleset);
 		const st = host?.state?.current?.();
@@ -2292,9 +2292,8 @@ async function loadNativePlaylists(characterId, ruleset, host, recentBids = []) 
 			}
 		}
 	} catch {
-		// fallback below
+		// no active playlist detected
 	}
-	if (activeId == null && playlists.length) activeId = playlists[0].id;
 	return { playlists, activeId, activeSource };
 }
 
@@ -2362,6 +2361,13 @@ async function overwritePlaylistById({ playlistId, entries, characterId, ruleset
 	if (savedCount === 0) throw new Error("覆盖写入后回读校验为 0 条，请重试。");
 
 	return { id: playlistId, name: origName, count: savedCount, backupRec, characterId, ruleset };
+}
+
+function resolveLiveHotTarget(data) {
+	const list = data?.nativePlaylists || [];
+	const src = data?.activePlaylistSource || "";
+	if ((src !== "live-queue" && src !== "state") || data?.activePlaylistId == null) return null;
+	return list.find((p) => p.id === data.activePlaylistId) || null;
 }
 
 // ─── Beatmap Metadata Resolver, Dedicated IndexedDB .osu Physics Cache & #maps Scanner ───
@@ -2883,15 +2889,23 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null, tri
 	const keyScale = chart.keys >= 7 ? 1.38 : 1.0;
 	const fSpeedCap = (4.5 + 25 * Math.min(1, sSpeed / 100) + Math.max(0, sSpeed - 100) * 1.6) * keyScale;
 	const fStamColCap = 1.8 + 6.4 * Math.min(1, sStam / 100) + Math.max(0, sStam - 100) * 0.45;
-	const fJackCap = (4.5 + 21 * Math.min(1, sJack / 100) + Math.max(0, sJack - 100) * 1.0) * (chart.keys >= 7 ? 1.22 : 1.0);
+	// Realistic 7K single-column jack cap (~12.3/s at Lv.100 7K) — prevents 11-15/s jack walls from hiding behind low SR!
+	const fJackCap = (2.8 + 8.2 * Math.min(1, sJack / 100) + Math.max(0, sJack - 100) * 0.45) * (chart.keys >= 7 ? 1.12 : 1.0);
 	const speedCapNps = empCaps?.empPeakNps > 0 ? empCaps.empPeakNps * 1.02 : fSpeedCap;
 	const stamCapColNps = empCaps?.empPeakCol > 0 ? empCaps.empPeakCol * 1.04 : fStamColCap;
-	const jackCapPerSec = empCaps?.empPeakJack > 0 ? empCaps.empPeakJack * 1.02 : fJackCap;
+	const jackCapPerSec = empCaps?.empPeakJack > 0 ? Math.min(empCaps.empPeakJack * 1.02, fJackCap * 1.32) : fJackCap;
 
-	// True simultaneous hold capacity on a 4K/7K keyboard (max <= keys)
+	// True simultaneous hold capacity + LN-density compound ceiling (LN + Independence + Tech)
 	const holdCap = Math.min(chart.keys, 2.4 + 3.4 * Math.min(1, (sLn * 0.55 + sIndep * 0.45) / 100));
+	const lnEffSkill = sLn * 0.55 + sIndep * 0.30 + sTech * 0.15;
+	const lnNpsCap = (5.2 + 12.8 * Math.min(1, lnEffSkill / 100) + Math.max(0, lnEffSkill - 100) * 0.50) * (chart.keys >= 7 ? 1.16 : 1.0);
+	const lnRatioAmp = chart.lnRatio >= 0.22 ? clamp((chart.lnRatio - 0.18) / 0.30, 0, 1.35) : 0;
 	const chordCap = 0.50 + 0.30 * Math.min(1, sTech / 100);
 	const svPenalty = chart.svJumps > 4 ? Math.max(0, (Math.min(30, chart.svJumps) / 30) * (1 - Math.min(1, sSv / 120)) * 0.12) : 0;
+	const burstJackEff = Number(chart.peakJack1s || 0) * r;
+	const burstJackExcess = Math.max(0, (burstJackEff - jackCapPerSec * 0.80) / Math.max(2.5, jackCapPerSec * 0.32));
+	const effDurSec = (chart.slices.length * 2) / r;
+	const marathonFactor = effDurSec > 210 ? clamp((effDurSec - 210) / 180, 0, 1.0) * clamp(1.18 - sStam / 115, 0.12, 1.0) : 0;
 
 	// Calibrated HP formula matching scoring-CF1ndKTv.js
 	const missHpLoss = (effHP + 1) * 0.75;
@@ -2930,24 +2944,35 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null, tri
 
 			// 1. Speed burst overload (only kicks in above 88% of calibrated cap)
 			const spOver = Math.max(0, (sliceNps - speedCapNps * 0.88) / Math.max(6, speedCapNps * 0.35));
-			// 2. Stamina cumulative fatigue (sustained per-column density above 92% cap)
-			const stOver = Math.max(0, (sliceColNps - stamCapColNps * 0.92) / Math.max(2, stamCapColNps * 0.35));
+			// 2. Stamina cumulative fatigue (sustained per-column density + marathon slow-recovery drain on 4:00+ maps)
+			const stamThresh = stamCapColNps * (marathonFactor > 0.25 ? 0.78 : 0.92);
+			const stOver = Math.max(0, (sliceColNps - stamThresh) / Math.max(1.8, stamCapColNps * 0.35));
+			const recovRate = 0.15 * (1 - marathonFactor * 0.45);
 			staminaFatigue = stOver > 0
-				? clamp(staminaFatigue + stOver * 0.12 * sliceDurSec, 0, 1.4)
-				: Math.max(0, staminaFatigue - 0.15 * sliceDurSec);
-			// 3. Jack overload (only above 88% of calibrated jack cap)
-			const jkOver = Math.max(0, (sliceJack - jackCapPerSec * 0.88) / Math.max(4, jackCapPerSec * 0.38));
-			// 4. True simultaneous LN hold overload (capped <= keys, never triggers on sequential short LNs!)
-			const lnOver = hd >= 3 ? Math.max(0, (hd - holdCap * 0.88) / Math.max(1.2, holdCap * 0.42)) * (0.45 + chart.lnRatio * 0.65) : 0;
+				? clamp(staminaFatigue + stOver * (0.12 + marathonFactor * 0.06) * sliceDurSec, 0, 1.65)
+				: Math.max(marathonFactor * (i / Math.max(1, nSlices)) * 0.22, staminaFatigue - recovRate * sliceDurSec);
+			// 3. Jack overload (2s sustained jack + 1s burst jack floor so 11-15/s jack walls are never diluted away!)
+			const jkSustained = Math.max(0, (sliceJack - jackCapPerSec * 0.72) / Math.max(2.5, jackCapPerSec * 0.34));
+			const jkBurst = (burstJackExcess > 0 && sliceJack >= jackCapPerSec * 0.48) ? burstJackExcess * 0.65 : 0;
+			const jkOver = Math.max(jkSustained, jkBurst);
+			// 4. LN overload: simultaneous holds + high-LN% density compound + LN-shield jack clash
+			const lnHoldOver = hd >= 3 ? Math.max(0, (hd - holdCap * 0.84) / Math.max(1.2, holdCap * 0.40)) * (0.45 + chart.lnRatio * 0.65) : 0;
+			const lnDenseOver = lnRatioAmp > 0
+				? Math.max(0, (sliceNps * (1 + lnRatioAmp * 0.42) - lnNpsCap * 0.76) / Math.max(4.0, lnNpsCap * 0.30)) * (0.55 + lnRatioAmp * 0.55)
+				: 0;
+			const lnJackClash = (lnRatioAmp > 0.15 && (sliceJack >= 4.2 || burstJackEff >= 9.0))
+				? lnRatioAmp * Math.max(0, (Math.max(sliceJack, burstJackEff * 0.68) - jackCapPerSec * 0.50) / Math.max(2.4, jackCapPerSec * 0.32)) * 0.78
+				: 0;
+			const lnOver = lnHoldOver + lnDenseOver + lnJackClash;
 			// 5. Dense multi-key chord overload
 			const chOver = chart.chord3Pct > chordCap ? (chart.chord3Pct - chordCap) * (sliceNps / Math.max(14, speedCapNps)) * 0.75 : 0;
 
 			if (tr === midTrial) {
 				const candidates = [
 					[spOver, `峰值 ${(chart.peakNps1s * r).toFixed(1)} NPS 爆发`],
-					[staminaFatigue * 0.85, `耐力持续过载`],
-					[jkOver, `纵连密度 (${(chart.peakJack1s * r).toFixed(0)}/s)`],
-					[lnOver, `同时多押LN (${chart.maxSimulHold}押)`],
+					[staminaFatigue * 0.85, marathonFactor > 0.25 ? `长曲耐力持续过载 (${fmtTime(Math.round(effDurSec))})` : `耐力持续过载`],
+					[jkOver, `高密度纵连 (${burstJackEff.toFixed(0)}/s)`],
+					[lnOver, lnJackClash > 0.25 ? `LN+纵连复合 (${Math.round(chart.lnRatio * 100)}% LN)` : lnDenseOver > lnHoldOver ? `高密LN物量 (${Math.round(chart.lnRatio * 100)}% LN)` : `同时多押LN (${chart.maxSimulHold}押)`],
 					[chOver, `多键叠键 (3K+ ${Math.round(chart.chord3Pct * 100)}%)`],
 				];
 				for (const [val, lbl] of candidates) {
@@ -2955,7 +2980,7 @@ function simulateChartPass(chart, rate, modsStr, charSkills, empCaps = null, tri
 				}
 			}
 
-			const stress = (spOver * 0.95 + staminaFatigue * 0.60 + jkOver * 0.88 + lnOver * 0.78 + chOver * 0.55 + svPenalty) * rngMult;
+			const stress = (spOver * 0.95 + staminaFatigue * 0.62 + jkOver * 0.94 + lnOver * 0.86 + chOver * 0.55 + svPenalty) * rngMult;
 			let missProb = 0.002 + Math.max(0, 1.05 - sAcc / 105) * 0.006;
 			if (stress > 0.30) {
 				missProb += Math.pow(stress - 0.30, 1.85) * (0.042 + Math.max(0, odFactor) * 0.10);
@@ -3288,13 +3313,18 @@ function recommendNewMapRate(mapInfo, passStats, { fast = false, rateBounds = nu
 							? clamp(Math.round(Number(physSim.minHp) * 0.85 + (physSim.status === "pass" ? 18 : physSim.status === "risk" ? 4 : -18)), 8, 98)
 							: (physSim.status === "pass" ? 90 : physSim.status === "risk" ? 64 : 26);
 				const baseP = Number.isFinite(Number(pred.passRatePct)) ? Number(pred.passRatePct) : 75;
-				const blendedP = clamp(Math.round(baseP * 0.52 + simP * 0.48), 5, 99);
-				const status = (physSim.status === "fail" || blendedP < 50)
+				// Physical reality ceiling: low-SR trap maps with extreme LN/Jack/Stamina demand can NEVER hide behind low SR!
+				const blendedP = simP < baseP
+					? clamp(Math.min(Math.round(baseP * 0.25 + simP * 0.75), Math.round(simP + 6)), 5, 99)
+					: clamp(Math.round(baseP * 0.52 + simP * 0.48), 5, 99);
+				const status = (physSim.status === "fail" || blendedP < 48)
 					? "fail"
-					: (physSim.status === "risk" || blendedP < 76)
-						? "risk"
-						: "pass";
-				const verdict = status === "pass" ? "物理稳过" : status === "risk" ? "物理偏危" : "物理高危";
+					: (physSim.status === "fluke" || blendedP < 65)
+						? "fluke"
+						: (physSim.status === "risk" || blendedP < 82)
+							? "risk"
+							: "pass";
+				const verdict = status === "pass" ? "物理稳过" : status === "risk" ? "物理偏危" : status === "fluke" ? "偶发混过" : "物理高危";
 				pred = {
 					...pred,
 					status,
@@ -3760,6 +3790,8 @@ async function scanDesktopLibrary(targetKeys = 7, force = false) {
 				const lnCnt = Number(ver.ln || 0);
 				const lnRatio = objs > 0 ? clamp(lnCnt / objs, 0, 1) : 0;
 				const bpm = Number(ver.bpm || 0);
+				const rawStatus = String(ver.status ?? info.status ?? "").toLowerCase();
+				const isLoved = Boolean(info.loved || ver.loved || rawStatus === "loved");
 				const rec = {
 					title: fullTitle || `Beatmap #${id}`,
 					version: ver.version || "",
@@ -3769,11 +3801,13 @@ async function scanDesktopLibrary(targetKeys = 7, force = false) {
 					objects: objs > 0 ? objs : 0,
 					bpm: bpm > 0 ? bpm : 0,
 					lnRatio,
+					loved: isLoved,
+					status: rawStatus || (isLoved ? "loved" : ""),
 					folder: entry.name || "",
 					osuFile: ver.file || "",
 				};
 				const prev = metaCache.get(id);
-				if (!prev || prev.sr !== rec.sr || prev.dur !== rec.dur || prev.objects !== rec.objects || prev.osuFile !== rec.osuFile) {
+				if (!prev || prev.sr !== rec.sr || prev.dur !== rec.dur || prev.objects !== rec.objects || prev.osuFile !== rec.osuFile || Boolean(prev.loved) !== rec.loved || (prev.status || "") !== rec.status) {
 					metaCache.set(id, rec);
 					metaChanged = true;
 				}
@@ -3834,12 +3868,16 @@ async function fetchMissingMeta(host, beatmapIds) {
 				const title = bm.beatmapset?.title || "";
 				const dur = normalizeDurSec(bm.total_length ?? bm.hit_length ?? 0);
 				const keys = Math.round(Number(bm.cs ?? bm.keys ?? 0));
+				const rawSt = String(bm.status ?? bm.beatmapset?.status ?? "").toLowerCase();
+				const isLoved = Boolean(bm.loved || bm.beatmapset?.loved || rawSt === "loved");
 				metaCache.set(id, {
 					title: artist ? `${artist} - ${title}` : (title || `Beatmap #${id}`),
 					version: bm.version || "",
 					dur: dur > 0 ? dur : 0,
 					keys: keys > 0 ? keys : 0,
 					sr: Number(bm.difficulty_rating ?? 0),
+					loved: isLoved,
+					status: rawSt || (isLoved ? "loved" : ""),
 				});
 				changed = true;
 			}
@@ -4678,6 +4716,7 @@ function buildBpAndPpModel(allScoreRows, ruleset, targetKeys, bestPpRows = null)
 	const bestByBid = new Map();
 	const bestComboByBid = new Map();
 	const exactSrByCombo = new Map(); // "bid|rate|mods" -> exact rosu-pp back-solved Star Rating!
+	const lovedBids = new Set(); // Passed high-acc plays with 0 PP -> guaranteed Loved/Unranked!
 	const kNmArr = [];
 	const kHrArr = [];
 	const kEzArr = [];
@@ -4731,19 +4770,26 @@ function buildBpAndPpModel(allScoreRows, ruleset, targetKeys, bestPpRows = null)
 		const grade = String(r.grade || "").toUpperCase();
 		if (grade === "F" || grade === "FAIL") continue;
 		const pp = Number(r.pp || 0);
+		const acc01 = Number(r.accuracy || 0);
+		const mods = normalizeMods(r.mods || "", false);
+		if (pp === 0 && acc01 >= 0.86 && !mods.includes("NF") && !mods.includes("EZ")) {
+			lovedBids.add(bid);
+			continue;
+		}
 		if (!(pp >= 10)) continue;
 		const meta = metaCache.get(bid);
 		if (meta?.keys && meta.keys !== targetKeys) continue;
 
 		const rate = Math.round(Number(r.rate || 1) * 100) / 100;
-		const mods = normalizeMods(r.mods || "", false);
-		const acc01 = Number(r.accuracy || 0);
 		if (acc01 > 0.815) {
+			// Convert oss!idle score.accuracy (PERF=1.0) -> rosu-pp Mania custom_accuracy (PERF=300/320) to avoid systematic SR underestimation!
+			const estMaRatio = clamp(0.50 + (acc01 - 0.88) * 3.4, 0.42, 0.93);
+			const rosuAcc01 = clamp(acc01 - (1 - estMaRatio) * 0.0625 * acc01, 0.805, 1.0);
 			const mul = 8 * (mods.includes("NF") ? 0.75 : 1) * (mods.includes("EZ") ? 0.5 : 1);
 			const chart = chartCache.get(bid);
 			const notes = Number(chart?.totalObjs || meta?.objects || 1500);
 			const lenMul = 1 + 0.1 * Math.min(1, Math.max(1, notes) / 1500);
-			const denom = mul * Math.max(0.01, 5 * acc01 - 4) * lenMul;
+			const denom = mul * Math.max(0.01, 5 * rosuAcc01 - 4) * lenMul;
 			const ratio = pp / denom;
 			if (ratio > 0.01 && Number.isFinite(ratio)) {
 				const solvedSr = Math.pow(ratio, 1 / 2.2) + 0.15;
@@ -4801,6 +4847,7 @@ function buildBpAndPpModel(allScoreRows, ruleset, targetKeys, bestPpRows = null)
 		bestByBid,
 		bestComboByBid,
 		exactSrByCombo,
+		lovedBids,
 		usedBestPpIndex: Boolean(Array.isArray(bestPpRows) && bestPpRows.length > 0),
 		wpp100: s100.wpp,
 		wpp200: s200.wpp,
@@ -4908,7 +4955,34 @@ function buildSortedNmSamples(featureSamples) {
 	return arr;
 }
 
-function predictPushAccAndPass({ bid, sr, lnRatio, durSec, rate, mods, passStats, sortedSamples }) {
+// Skill / Prestige / Genetics-aware Bot Performance Profile for PP & Acc Push modeling
+function spBuildBotSkillProfile(data) {
+	const effSkills = {};
+	const geneStrength = {};
+	const genetics = data?.liveProfile?.genetics || null;
+	for (const sk of SKILLS_7K) {
+		const a = data?.skillDetails?.[sk] || {};
+		const b = data?.liveProfile?.skills?.[sk] || {};
+		const merged = {
+			level: typeof b.level === "number" && (b.level > 0 || b.prestige > 0 || !a.level) ? b.level : Number(a.level || 0),
+			xp: typeof b.xp === "number" && (b.xp > 0 || b.level > 0) ? b.xp : Number(a.xp || 0),
+			prestige: Number(b.prestige ?? a.prestige ?? 0),
+			lifetimeXp: Number(b.lifetimeXp || a.lifetimeXp || a.totalXp || 0),
+		};
+		const effLv = spEffectiveLevelOf(merged);
+		const gStr = genetics ? spGetGeneStrength(genetics, sk) : 0;
+		geneStrength[sk] = gStr;
+		// Active gene ring provides tangible play-strength lift (up to ~+3.5 effective levels at 1.5x ring)
+		effSkills[sk] = Math.max(1, effLv + gStr * 2.4);
+	}
+	const accLv = effSkills.accuracy || 75;
+	const focusLv = effSkills.focus || 75;
+	// Bot's theoretical accuracy ceiling scales smoothly with effective Accuracy + Focus + Gene strength
+	const botAccCap = clamp(93.8 + Math.min(1, accLv / 100) * 4.0 + Math.max(0, accLv - 100) * 0.08 + (geneStrength.accuracy || 0) * 0.35, 92.5, 99.4);
+	return { effSkills, geneStrength, accLv, focusLv, botAccCap };
+}
+
+function predictPushAccAndPass({ bid, sr, lnRatio, durSec, rate, mods, passStats, sortedSamples, botProfile = null }) {
 	const effSr = sr * Math.pow(rate, 0.90);
 	const isHR = String(mods || "").includes("HR");
 	const hrEff = isHR ? effSr * 1.07 : effSr;
@@ -4964,14 +5038,15 @@ function predictPushAccAndPass({ bid, sr, lnRatio, durSec, rate, mods, passStats
 	passProb += clamp((predAcc - 93.8) * 1.45, -14, 6);
 	if (effLnRatio >= 0.45 && z > 0.3) passProb -= 3.5;
 
-	// Wire full-library .osu physics (Peak NPS, Jack density, simultaneous LN holds, HP drain, OD) when cached!
+	// Wire full-library .osu physics (Peak NPS, Jack density, simultaneous LN holds, HP drain, OD) + Skill/Prestige/Genetics!
 	let physicsTag = "";
 	let physModeled = false;
+	const simSkills = botProfile?.effSkills || passStats?.charSkills;
 	if (chart) {
 		physModeled = true;
 		const peakNps = Math.round(chart.peakNps1s * rate);
 		physicsTag = `Peak ${peakNps} NPS · LN ${Math.round(chart.lnRatio * 100)}% · HP${chart.hp}`;
-		const physSim = simulateChartPass(chart, rate, mods || "", passStats?.charSkills, passStats?.empCaps);
+		const physSim = simulateChartPass(chart, rate, mods || "", simSkills, passStats?.empCaps);
 		if (physSim) {
 			const simP = Number.isFinite(Number(physSim.passProb))
 				? Number(physSim.passProb)
@@ -4980,14 +5055,30 @@ function predictPushAccAndPass({ bid, sr, lnRatio, durSec, rate, mods, passStats
 					: Number.isFinite(Number(physSim.minHp))
 						? clamp(Math.round(Number(physSim.minHp) * 0.85 + (physSim.status === "pass" ? 18 : physSim.status === "risk" ? 4 : -18)), 8, 98)
 						: (physSim.status === "pass" ? 90 : physSim.status === "risk" ? 64 : 26);
-			const physW = physSim.status === "fail" ? 0.55 : physSim.status === "risk" ? 0.42 : 0.35;
-			passProb = passProb * (1 - physW) + simP * physW;
-			// Modulate unplayed Acc slightly for high OD / heavy jack / heavy SV traps
+			// Hard physical ceiling: unpassable high-LN/jack/stamina maps can NEVER be inflated by low SR!
+			if (simP < passProb) {
+				passProb = Math.min(passProb * 0.30 + simP * 0.70, simP + 6);
+			} else {
+				passProb = passProb * 0.65 + simP * 0.35;
+			}
+			// Modulate unplayed Acc for OD / jacks / SV AND lagging skill bottlenecks (LN / Jacks / Tech / Acc)
 			const odDelta = clamp((chart.od - 8.0) * 0.28, -0.5, 0.9);
-			const jackPenalty = chart.jackRatio >= 0.26 ? (chart.jackRatio - 0.22) * 3.2 : 0;
+			const jackPenalty = chart.jackRatio >= 0.24 ? (chart.jackRatio - 0.20) * 3.4 : 0;
 			const svPenalty = chart.svJumps >= 10 ? 0.45 : 0;
-			predAcc -= (odDelta + jackPenalty + svPenalty);
+			let skillGapPenalty = 0;
+			if (botProfile?.effSkills) {
+				const es = botProfile.effSkills;
+				const avgCore = (es.speed + es.stamina + es.jacks + es.ln + es.technical) / 5;
+				if (chart.lnRatio >= 0.30 && es.ln < avgCore - 4) skillGapPenalty += clamp((avgCore - es.ln) * 0.08 * chart.lnRatio * 2.2, 0, 1.8);
+				if (chart.peakJack1s * rate >= 9 && es.jacks < avgCore - 4) skillGapPenalty += clamp((avgCore - es.jacks) * 0.09, 0, 1.8);
+				if (chart.chord3Pct >= 0.42 && es.technical < avgCore - 4) skillGapPenalty += clamp((avgCore - es.technical) * 0.07, 0, 1.4);
+			}
+			predAcc -= (odDelta + jackPenalty + svPenalty + skillGapPenalty);
 		}
+	}
+	// Cap optimistic unplayed Acc by the bot's actual Accuracy + Prestige + Genetics ceiling
+	if (botProfile?.botAccCap) {
+		predAcc = Math.min(predAcc, botProfile.botAccCap);
 	}
 
 	// Blend with real historical combo pass/fail outcomes when available
@@ -5041,11 +5132,20 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
 	const minAccGate = isAggressive ? 89.8 : isUltraSafe ? 93.0 : 91.2;
 	const minDeltaGate = isBp200 ? 0.001 : (isUltraSafe ? 0.02 : 0.15);
 
-	// Focus / Concentration long-song drift model (played-BDxC3pV0.js `class y`)
+	// Focus / Concentration long-song drift model + Skill/Prestige/Genetics Bot Profile
+	const botProfile = spBuildBotSkillProfile(data);
 	const focusEffLv = spGetFocusEffLevel(data.ruleset, data.skillDetails);
 	const focusDrift = focusEffLv != null ? spFocusDriftModel(focusEffLv) : null;
+	const isLovedOrUnranked = (bid, m) => {
+		if (ppData.lovedBids?.has(bid)) return true;
+		if (!m) return false;
+		if (m.loved) return true;
+		const st = String(m.status || "").toLowerCase();
+		if (st && st !== "ranked" && st !== "approved") return true;
+		return false;
+	};
 
-	// 1. PP Push Candidates (NM-only, NO HR, strictly within unlocked Speed rate bounds!)
+	// 1. PP Push Candidates (NM-only, NO HR, NO Loved/Unranked, strictly within unlocked Speed rate bounds!)
 	const rateBounds = spUnlockedRateBounds(data);
 	const ppCandidates = [];
 	const allTestRates = [0.75, 0.80, 0.85, 0.90, 0.95, 1.00, 1.05, 1.10, 1.15, 1.20, 1.25, 1.30];
@@ -5055,6 +5155,7 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
 	for (const [bid, m] of metaCache.entries()) {
 		if (!m || !(m.sr > 0)) continue;
 		if (m.keys && m.keys !== targetKeys) continue;
+		if (isLovedOrUnranked(bid, m)) continue;
 		const durSec = normalizeDurSec(m.dur || 0) || 150;
 		const objects = Number(m.objects || 0);
 		const lnRatio = clamp(Number(m.lnRatio || 0), 0, 1);
@@ -5076,7 +5177,7 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
 
 			const mods = ""; // Strictly exclude HR from PP Push
 			const basePred = predictPushAccAndPass({
-				bid, sr: m.sr, lnRatio, durSec, rate, mods, passStats, sortedSamples,
+				bid, sr: m.sr, lnRatio, durSec, rate, mods, passStats, sortedSamples, botProfile,
 			});
 			const effPlaySec = Math.max(20, durSec / rate);
 			const drift = focusDrift ? focusDrift.evalDuration(effPlaySec) : { hasRisk: false, accDrop: 0, passDropPct: 0 };
@@ -5157,13 +5258,14 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
 		if (bp.acc >= maxCurAcc || bp.acc < 85.0) continue;
 
 		const m = metaCache.get(bp.bid);
+		if (isLovedOrUnranked(bp.bid, m)) continue;
 		const sr = bp.sr || Number(m?.sr || 0);
 		const objects = bp.objects || Number(m?.objects || 1200);
 		const durSec = bp.dur || normalizeDurSec(m?.dur || 0) || 150;
 		const lnRatio = clamp(Number(bp.lnRatio ?? m?.lnRatio ?? 0), 0, 1);
 
 		const pred = sr > 0
-			? predictPushAccAndPass({ bid: bp.bid, sr, lnRatio, durSec, rate: bp.rate, mods: bp.mods, passStats, sortedSamples })
+			? predictPushAccAndPass({ bid: bp.bid, sr, lnRatio, durSec, rate: bp.rate, mods: bp.mods, passStats, sortedSamples, botProfile })
 			: { predAcc: Math.min(98.0, bp.acc + 1.4), accStd: 1.3, passProb: 90, effSr: 0 };
 
 		const std = clamp(Number(pred.accStd || 1.3), 0.75, 2.4);
@@ -5286,6 +5388,268 @@ function spXpBelow(level) {
 		SP_XP_BELOW_CACHE.push(SP_XP_BELOW_CACHE[SP_XP_BELOW_CACHE.length - 1] + spXpForLevel(SP_XP_BELOW_CACHE.length - 1));
 	}
 	return SP_XP_BELOW_CACHE[top];
+}
+
+function spXpAtFloatLevel(lvlFloat) {
+	const lv = Math.max(0, Number(lvlFloat) || 0);
+	const fl = Math.floor(lv);
+	const frac = lv - fl;
+	if (frac <= 1e-9) return spXpBelow(fl);
+	const xpIn = frac * spXpForLevel(fl);
+	return spXpBelow(fl) + (xpIn <= 1.05 ? 1 : Math.ceil(xpIn));
+}
+
+// ─── SmartUpgrades Dual-Algorithm Engine (FarmHelper + Optimal Prestige Routes) ───
+const SP_SU_LV_CB = makeCubicEase(0, 0.8, 0.4, 1);
+const SP_SU_OPT_ROUTES_RAW = [[0,"8,19.3366,m,m,m,m,m,m,m;10,30,20.0005,30.0004,81.9107,89.4923,97.7444,88,80.0001,m;10,38,c,81.3564,89.9666,100.0567,100.2265,c,c,m;10,36.971,29.74,85.6075,95.921,100.1531,100.524,100.3164,c,m;10,39,c,90.9759,100.0893,100.4103,101.0792,100.3164,c,m;11,88.1752,c,91.3859,100.1733,100.646,101.2839,101.0089,c,m;12,89.2244,c,95.2725,100.2447,100.8973,101.5376,101.3902,c,m;12,90.6382,c,100.091,100.4417,101.1711,102.0525,101.3902,c,m;13,91.8372,82.2491,100.1226,100.5603,101.3062,102.2491,102.018,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,94.5073,87,100.2193,100.9415,101.7524,102.9183,102.5583,c,m;14,96.6146,90,100.3108,101.1084,102.1059,103.3753,102.5583,c,m;16,100.0711,c,100.5601,101.4189,102.6287,104.0732,c,c,m;16,100.0711,c,100.6291,101.5209,102.8175,104.4018,101.0732,c,m;16,100.0711,c,100.6831,101.5999,102.9662,104.6123,103.0732,c,m;18,100.0987,c,100.7757,101.7197,103.1013,104.8436,103.7662,c,m;18,100.0987,c,100.8576,101.8457,103.2502,105.1325,103.7662,c,m;18,100.0831,100.1555,101.0188,102.0507,103.5079,105.4954,103.7662,c,m;18,100.0937,100.1928,101.0796,102.1776,103.7858,105.9077,103.7662,c,m;20,100.0885,100.1743,101.0493,102.114,103.6461,105.6999,105.552,c,m;20,100.0991,100.1873,101.0795,102.1817,103.8018,105.9346,106.0072,c,m;20,100.1093,100.2506,101.1749,102.3792,104.1545,106.4296,106.0072,c,m;20,100.1238,100.3067,101.2689,102.5802,104.4531,106.9339,106.0072,c,m;23,100.1446,100.3852,101.4033,102.8578,104.85,107.441,105.6809,c,m;23,100.1416,100.3739,101.3849,102.8256,104.8058,107.4056,106.96,c,m;23,100.1532,100.4286,101.4769,103.0192,105.0934,107.8443,106.96,c,m;23,100.1674,100.4906,101.5844,103.1612,105.3493,108.2568,106.96,c,m;25,100.173,100.5117,101.623,103.2063,105.4139,108.343,107.7599,c,m;25,100.1845,100.5681,101.7204,103.3422,105.6773,108.7472,107.7599,c,m;27,100.212,100.6932,101.9431,103.6252,106.1213,109.3527,106.8988,c,m;28,100.1924,100.6004,101.7853,103.4339,105.8458,109.0012,109.1958,c,m;28,100.2101,100.6891,101.9355,103.6316,106.154,109.4421,109.1958,c,m;28,100.2276,100.7752,102.0456,103.8417,106.443,109.9172,109.1958,c,m;28,100.2457,100.8666,102.1288,104.0459,106.7566,110.2654,109.1958,c,m;28,100.264,100.9615,102.2159,104.2056,107.0692,110.629,109.1958,c,m;30,100.2829,101.0214,102.3061,104.3488,107.2615,110.8694,109.7963,c,m"],[5,"8,19,m,m,m,m,m,m,m;10,29.9527,20.0005,30.0004,81.8441,89.4705,97.7868,88,80.0001,m;10,33.1978,26,81.2784,89.9407,100.0565,100.2265,c,c,m;10,33.5267,25.5304,85.5344,96.0411,100.1542,100.5301,100.3091,c,m;11,35,c,89.527,100.067,100.3292,100.9956,100.7157,c,m;11,88,c,91.3223,100.1714,100.6423,101.2843,101.0089,c,m;12,89.3019,c,96.1427,100.2598,100.9537,101.5957,101.3022,c,m;12,90.4046,80.5206,100.0899,100.4395,101.1701,102.0525,101.3902,c,m;13,91.4643,82.752,100.1227,100.5641,101.3133,102.2647,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,94.0692,87,100.2154,100.9322,101.7468,102.9186,102.5583,c,m;15,97.3617,91.4271,100.3548,101.1726,102.225,103.5984,101.3007,c,m;16,100.0607,c,100.5016,101.3497,102.5097,104.058,101.0732,c,m;16,94.4885,100.0728,100.4575,101.2945,102.4216,103.937,103.6952,c,m;16,95.8581,100.1008,100.5829,101.4667,102.7321,104.3405,103.7269,c,m;18,100.0886,c,100.7177,101.6475,103.0301,104.7264,103.7662,c,m;18,100.0987,c,100.8532,101.8423,103.2484,105.1319,103.7662,c,m;18,100.0794,100.1551,101.0166,102.048,103.5055,105.4951,103.7662,c,m;18,100.0898,100.192,101.0769,102.1744,103.7829,105.9074,103.7662,c,m;20,100.0885,100.1743,101.0493,102.114,103.6461,105.6999,105.552,c,m;20,100.0921,100.2004,101.0906,102.2034,103.8468,106.002,105.9102,c,m;20,100.1051,100.2492,101.1717,102.3752,104.1518,106.4287,106.0072,c,m;20,100.1192,100.3049,101.2651,102.5757,104.4501,106.933,106.0072,c,m;23,100.1338,100.3648,101.3671,102.7966,104.7812,107.3855,105.6809,c,m;23,100.1344,100.3675,101.3717,102.8067,104.7963,107.4055,106.96,c,m;23,100.148,100.4256,101.4718,103.0155,105.0904,107.8433,106.96,c,m;23,100.1619,100.487,101.5788,103.1572,105.346,108.2559,106.96,c,m;25,100.1649,100.5008,101.603,103.1893,105.4042,108.3429,107.7599,c,m;25,100.1787,100.5639,101.714,103.3376,105.6734,108.7461,107.7599,c,m;27,100.2006,100.6685,101.9005,103.5889,106.0992,109.3564,106.8988,c,m;28,100.1869,100.6028,101.7831,103.4304,105.8424,108.9997,109.1958,c,m;28,100.2038,100.6839,101.928,103.6262,106.1505,109.4407,109.1958,c,m;28,100.2209,100.7693,102.0415,103.8357,106.4391,109.9158,109.1958,c,m;28,100.2387,100.8599,102.1243,104.0415,106.7524,110.2645,109.1958,c,m;28,100.2566,100.9539,102.211,104.2008,107.0657,110.6281,109.1958,c,m;30,100.2631,100.9886,102.2431,104.26,107.162,110.7639,109.7963,c,m"],[10,"8,19,m,m,m,m,m,m,m;10,29,20.0005,30.0004,81.7732,89.4427,97.7997,88,80.0001,m;10,31,21.799,81.1902,89.9186,100.0562,100.2264,c,c,m;10,32.0387,c,85.3995,95.8984,100.1534,100.5302,100.3091,c,m;11,35,c,89.8464,100.072,100.3493,101.0196,100.6208,c,m;11,87.7113,c,91.3836,100.1701,100.6406,101.2845,101.0089,c,m;12,89.3019,c,95.9188,100.2587,100.953,101.5969,101.3009,c,m;12,90.0702,80.7958,100.0888,100.4372,101.169,102.0525,101.3902,c,m;13,91.1249,82.9913,100.1213,100.5613,101.3119,102.2647,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,93.769,87,100.2132,100.9275,101.7444,102.9182,102.5583,c,m;15,96.7908,91.914,100.3511,101.1701,102.2232,103.5986,101.3007,c,m;16,100.058,c,100.4977,101.3467,102.5076,104.0582,101.0732,c,m;16,94.2214,100.0716,100.4547,101.2927,102.4211,103.9393,103.6926,c,m;16,95.5773,100.0992,100.5785,101.4634,102.7294,104.3401,103.7269,c,m;18,100.0854,c,100.712,101.6431,103.028,104.726,103.7662,c,m;18,100.0987,c,100.849,101.839,103.2466,105.1313,103.7662,c,m;18,100.076,100.1546,101.0143,102.0453,103.503,105.4948,103.7662,c,m;18,100.0861,100.1912,101.0743,102.1713,103.7801,105.9071,103.7662,c,m;20,100.0885,100.1743,101.0493,102.114,103.6461,105.6999,105.552,c,m;20,100.0884,100.1995,101.0879,102.2002,103.8438,106.0017,105.9102,c,m;20,100.1011,100.2478,101.1684,102.3713,104.1491,106.428,106.0072,c,m;20,100.1149,100.3029,101.2613,102.5711,104.4471,106.9323,106.0072,c,m;23,100.1292,100.3623,101.3627,102.7914,104.7778,107.3849,105.6809,c,m;23,100.1298,100.3649,101.3673,102.8012,104.7927,107.4046,106.96,c,m;23,100.1431,100.4225,101.4668,103.0119,105.0875,107.8424,106.96,c,m;23,100.1567,100.4835,101.5732,103.1531,105.3428,108.2552,106.96,c,m;25,100.1597,100.4971,101.5972,103.1851,105.4008,108.3419,107.7599,c,m;25,100.1732,100.5596,101.7076,103.333,105.6697,108.745,107.7599,c,m;27,100.1947,100.6634,101.8932,103.5836,106.0961,109.3557,106.8988,c,m;28,100.1813,100.5981,101.7762,103.4253,105.8381,108.9982,109.1958,c,m;28,100.1978,100.6785,101.9204,103.6205,106.147,109.4394,109.1958,c,m;28,100.2146,100.7631,102.0373,103.8295,106.4353,109.9145,109.1958,c,m;30,100.2304,100.8442,102.1116,104.0223,106.7174,110.2299,109.2122,c,m;30,100.2469,100.9314,102.1921,104.1705,107.0209,110.5691,109.2122,c,m;30,100.256,100.9805,102.2378,104.2548,107.1582,110.7629,109.7963,c,m"],[15,"8,19,m,m,m,m,m,m,m;10,27.9894,20.0005,30.0004,81.6863,89.3921,97.784,88.1966,80.0001,m;10,29,20.0005,81.1024,89.8881,100.056,100.2264,c,c,m;10,32,c,85.3054,95.8437,100.1528,100.5301,100.3091,c,m;11,35,c,89.7762,100.0716,100.3489,101.02,100.6197,c,m;11,87.4236,c,91.4491,100.1689,100.639,101.2846,101.0089,c,m;12,89.0648,c,95.9172,100.257,100.9506,101.5968,101.3009,c,m;12,89.9355,80.7081,100.0878,100.4352,101.1681,102.0525,101.3902,c,m;13,90.9602,82.9435,100.1201,100.5587,101.3106,102.2645,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,93.4527,87.0814,100.2111,100.9231,101.7421,102.9178,102.5583,c,m;15,96.4743,92,100.348,101.1679,102.2217,103.5987,101.3007,c,m;16,100.0554,c,100.4941,101.3439,102.5057,104.0584,101.0732,c,m;16,93.9817,100.0703,100.4513,101.2902,102.419,103.9386,103.6926,c,m;16,95.3158,100.0976,100.5744,101.4603,102.7269,104.3397,103.7269,c,m;18,100.0823,c,100.7065,101.6389,103.0261,104.7257,103.7662,c,m;18,100.0987,c,100.845,101.8359,103.2449,105.1308,103.7662,c,m;18,100.0727,100.154,101.0121,102.0428,103.5006,105.4946,103.7662,c,m;18,100.0827,100.1903,101.0718,102.1684,103.7773,105.9069,103.7662,c,m;20,100.0792,100.1719,101.042,102.1045,103.6345,105.6922,105.5667,c,m;20,100.0849,100.1985,101.0853,102.1969,103.8405,106.001,105.9102,c,m;20,100.0974,100.2464,101.1653,102.3675,104.1466,106.4272,106.0072,c,m;22,100.1061,100.2815,101.2245,102.4948,104.3366,106.7488,106.3435,c,m;22,100.119,100.3345,101.3148,102.6907,104.6304,107.1931,106.3435,c,m;23,100.1255,100.3625,101.363,102.7961,104.7892,107.4037,106.96,c,m;23,100.1386,100.4196,101.462,103.0084,105.0847,107.8415,106.96,c,m;23,100.152,100.48,101.5679,103.1493,105.3398,108.2545,106.96,c,m;25,100.1549,100.4935,101.5917,103.1811,105.3975,108.341,107.7599,c,m;25,100.1681,100.5555,101.7015,103.3286,105.6661,108.7441,107.7599,c,m;27,100.1893,100.6584,101.8862,103.5786,106.0932,109.3551,106.8988,c,m;28,100.176,100.5936,101.7696,103.4204,105.8341,108.9968,109.1958,c,m;28,100.1922,100.6733,101.9131,103.6152,106.1436,109.4383,109.1958,c,m;28,100.2088,100.7572,102.0332,103.8236,106.4316,109.9133,109.1958,c,m;30,100.2242,100.8376,102.1071,104.0179,106.7134,110.2291,109.2122,c,m;30,100.2404,100.9241,102.1874,104.1658,107.0176,110.5683,109.2122,c,m;30,100.2494,100.9728,102.2327,104.2499,107.1547,110.762,109.7963,c,m"],[20,"8,19,m,m,m,m,m,m,m;10,26,20.0005,30.0004,81.5952,89.3407,97.7696,88.4533,80.0001,m;10,28.9068,20.0005,81.0208,89.846,100.0558,100.2264,c,c,m;10,31,c,85.2005,95.7907,100.1522,100.53,100.3091,c,m;11,34.9883,c,89.699,100.071,100.348,101.02,100.6197,c,m;11,87.1525,c,91.5083,100.1677,100.6375,101.2847,101.0089,c,m;12,88.9473,79,95.8571,100.2556,100.9485,101.5966,101.3009,c,m;12,89.6234,80.9425,100.0868,100.4332,101.1671,102.0526,101.3902,c,m;13,90.664,83,100.1188,100.5561,101.3093,102.2644,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,93.1469,87.2208,100.2091,100.919,101.74,102.9174,102.5583,c,m;15,96.1958,92,100.3451,101.1659,102.2202,103.5987,101.3007,c,m;16,100.053,c,100.4906,101.3412,102.5038,104.0586,101.0732,c,m;16,93.7222,100.0691,100.4481,101.2877,102.417,103.9381,103.6926,c,m;16,95.0719,100.0961,100.5705,101.4573,102.7245,104.3393,103.7269,c,m;18,100.0794,c,100.7013,101.6348,103.0242,104.7254,103.7662,c,m;18,100.0956,c,100.8388,101.8312,103.2428,105.1306,103.7662,c,m;18,100.0697,100.1535,101.0101,102.0403,103.4983,105.4943,103.7662,c,m;18,100.0795,100.1895,101.0694,102.1656,103.7748,105.9067,103.7662,c,m;20,100.0792,100.1719,101.042,102.1045,103.6345,105.6922,105.5667,c,m;20,100.0816,100.1975,101.0827,102.1938,103.8373,106.0003,105.9102,c,m;20,100.0939,100.245,101.1623,102.3639,104.1442,106.4265,106.0072,c,m;22,100.1025,100.2798,101.2212,102.4909,104.3338,106.748,106.3435,c,m;22,100.1151,100.3323,101.311,102.6862,104.6274,107.1924,106.3435,c,m;23,100.1216,100.3601,101.359,102.7912,104.7858,107.4029,106.96,c,m;23,100.1344,100.4168,101.4575,103.0052,105.0821,107.8407,106.96,c,m;23,100.1475,100.4767,101.5629,103.1457,105.3369,108.2538,106.96,c,m;25,100.1504,100.4901,101.5865,103.1773,105.3944,108.3401,107.7599,c,m;25,100.1634,100.5515,101.6958,103.3244,105.6627,108.7432,107.7599,c,m;27,100.1842,100.6537,101.8796,103.5739,106.0904,109.3545,106.8988,c,m;28,100.1711,100.5893,101.7635,103.4159,105.8303,108.9954,109.1958,c,m;28,100.1871,100.6684,101.9062,103.6101,106.1405,109.4371,109.1958,c,m;28,100.2033,100.7516,102.0294,103.8181,106.4282,109.9122,109.1958,c,m;30,100.2185,100.8313,102.103,104.0138,106.7096,110.2283,109.2122,c,m;30,100.2344,100.9172,102.1828,104.1614,107.0144,110.5675,109.2122,c,m;30,100.2432,100.9654,102.228,104.2452,107.1513,110.7611,109.7963,c,m"],[25,"8,18.9103,m,m,m,m,m,m,m;10,26,20.0005,30.0004,81.5132,89.2846,97.7432,88.6257,80.0001,m;10,28,20.0005,81,89.8053,100.0556,100.2264,c,c,m;10,30.6723,c,85.1112,95.741,100.1517,100.5299,100.3091,c,m;11,34,c,89.6108,100.0704,100.347,101.02,100.6197,c,m;11,87,c,91.4972,100.1667,100.6361,101.2847,101.0089,c,m;12,88.6455,79,95.8588,100.2541,100.9462,101.5966,101.3009,c,m;12,89.3476,81,100.0859,100.4312,101.1662,102.0526,101.3902,c,m;13,90.3951,83,100.1176,100.5535,101.308,102.2643,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,92.9279,87.2501,100.2073,100.9152,101.738,102.917,102.5583,c,m;15,100.0632,c,100.3802,101.1953,102.2337,103.5805,101.3007,c,m;16,100.0508,c,100.4873,101.3386,102.502,104.0588,101.0732,c,m;16,93.479,100.0679,100.4451,101.2854,102.4151,103.9375,103.6926,c,m;16,94.7923,100.0947,100.5667,101.4544,102.7222,104.3389,103.7269,c,m;18,100.0768,c,100.6964,101.631,103.0224,104.7251,103.7662,c,m;18,100.0926,c,100.8329,101.8267,103.2407,105.1304,103.7662,c,m;18,100.0669,100.1529,101.0081,102.038,103.4961,105.4941,103.7662,c,m;18,100.0765,100.1886,101.0672,102.1629,103.7723,105.9065,103.7662,c,m;20,100.0792,100.1719,101.042,102.1045,103.6345,105.6922,105.5667,c,m;20,100.0786,100.1965,101.0803,102.1909,103.8344,105.9995,105.9102,c,m;20,100.0906,100.2437,101.1595,102.3605,104.142,106.4259,106.0072,c,m;22,100.0991,100.2781,101.2181,102.4871,104.3313,106.7471,106.3435,c,m;22,100.1115,100.3303,101.3075,102.6819,104.6245,107.1918,106.3435,c,m;23,100.1179,100.3578,101.3552,102.7866,104.7827,107.4021,106.96,c,m;23,100.1305,100.4141,101.4532,103.0021,105.0796,107.8398,106.96,c,m;23,100.1434,100.4735,101.5581,103.1422,105.3341,108.2532,106.96,c,m;25,100.1462,100.4867,101.5815,103.1737,105.3915,108.3392,107.7599,c,m;26,100.1572,100.5396,101.6757,103.3006,105.6232,108.6877,107.8851,c,m;27,100.1794,100.6492,101.8734,103.5693,106.0877,109.354,106.8988,c,m;28,100.1666,100.5851,101.7575,103.4115,105.8266,108.9941,109.1958,c,m;28,100.1822,100.6636,101.8996,103.6053,106.1375,109.4361,109.1958,c,m;28,100.1982,100.7463,102.0258,103.8127,106.4249,109.9111,109.1958,c,m;30,100.2131,100.8253,102.099,104.0099,106.706,110.2275,109.2122,c,m;30,100.2288,100.9105,102.1785,104.1571,107.0114,110.5667,109.2122,c,m;30,100.2374,100.9584,102.2234,104.2407,107.1481,110.7602,109.7963,c,m"],[30,"8,18.5845,m,m,m,m,m,m,m;10,25.2963,20.0005,30.0004,81.4376,89.2389,97.7268,88.8038,80.0001,m;10,28,20.0005,81,89.7599,100.0553,100.2265,c,c,m;10,30,20.0005,85.02,95.6927,100.1511,100.5298,100.3091,c,m;11,33.1774,c,89.5283,100.0697,100.3462,101.0199,100.6197,c,m;11,86.827,c,91.4965,100.1657,100.6348,101.2848,101.0089,c,m;12,88.3623,79,95.8583,100.2525,100.9441,101.5965,101.3009,c,m;12,89.1009,81,100.0849,100.4293,101.1653,102.0526,101.3902,c,m;13,90.1426,83,100.1164,100.5511,101.3068,102.2642,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,92.6397,87.3646,100.2055,100.9114,101.736,102.9167,102.5583,c,m;15,100.0632,c,100.3783,101.194,102.2327,103.5803,101.3007,c,m;16,100.0487,c,100.4841,101.3362,102.5003,104.059,101.0732,c,m;16,93.2501,100.0669,100.4422,101.2832,102.4133,103.9369,103.6926,c,m;17,100.0782,c,100.7238,101.6665,103.0601,104.7559,101.373,c,m;18,100.0742,c,100.6916,101.6274,103.0207,104.7248,103.7662,c,m;18,100.0899,c,100.8272,101.8224,103.2387,105.1302,103.7662,c,m;18,100.0646,100.1521,101.0063,102.0359,103.4941,105.4939,103.7662,c,m;18,100.0738,100.1877,101.065,102.1604,103.7699,105.9063,103.7662,c,m;20,100.0792,100.1719,101.042,102.1045,103.6345,105.6922,105.5667,c,m;20,100.0758,100.1955,101.078,102.1881,103.8315,105.9987,105.9102,c,m;20,100.0876,100.2423,101.1568,102.3573,104.1398,106.4252,106.0072,c,m;22,100.096,100.2765,101.2151,102.4835,104.3288,106.7464,106.3435,c,m;22,100.1081,100.3283,101.3041,102.6778,104.6217,107.1912,106.3435,c,m;23,100.1144,100.3556,101.3515,102.7821,104.7797,107.4013,106.96,c,m;23,100.1268,100.4114,101.4491,102.998,105.0772,107.8391,106.96,c,m;23,100.1395,100.4705,101.5535,103.1389,105.3315,108.2526,106.96,c,m;25,100.1422,100.4836,101.5768,103.1702,105.3886,108.3384,107.7599,c,m;26,100.1531,100.536,101.6705,103.2968,105.6201,108.6868,107.8851,c,m;27,100.1749,100.6448,101.8674,103.565,106.0852,109.3535,106.8988,c,m;28,100.1623,100.5812,101.7519,103.4074,105.8231,108.9929,109.1958,c,m;28,100.1777,100.659,101.8934,103.6007,106.1346,109.435,109.1958,c,m;28,100.1934,100.7411,102.0223,103.8077,106.4218,109.9101,109.1958,c,m;30,100.2081,100.8196,102.0952,104.0062,106.7026,110.2268,109.2122,c,m;30,100.2235,100.9042,102.1744,104.1531,107.0085,110.566,109.2122,c,m;30,100.2319,100.9517,102.2191,104.2365,107.145,110.7594,109.7963,c,m"],[40,"8,16.1571,m,m,m,m,m,m,m;10,25,20.0005,30.0004,81.3071,89.1589,97.701,89,80.0001,m;10,27,20.0005,80.8611,89.69,100.0549,100.2266,c,c,m;10,29,20.0005,85,95.6068,100.1503,100.5295,100.3091,c,m;11,32,c,89.3792,100.0686,100.3445,101.0198,100.6197,c,m;11,86.3599,c,91.5769,100.1637,100.6321,101.285,101.0089,c,m;12,88,79,95.8001,100.25,100.9403,101.5962,101.3009,c,m;12,88.7856,81,100.0833,100.426,101.1637,102.0526,101.3902,c,m;13,89.8023,83,100.1144,100.5468,101.3047,102.2639,101.9943,c,m;14,93.0621,85,100.1687,100.7407,101.517,102.5675,102.2615,c,m;14,92.106,87.5743,100.2022,100.9044,101.7323,102.916,102.5583,c,m;15,94.956,92.4041,100.3345,101.1584,102.2148,103.5989,101.3007,c,m;16,100.0487,c,100.4799,101.3332,102.4979,104.0587,101.0732,c,m;16,92.872,100.0669,100.4376,101.2797,102.4103,103.9357,103.6926,c,m;17,100.0593,c,100.5954,101.4961,102.7986,104.4352,103.3088,c,m;18,100.0696,c,100.6827,101.6205,103.0175,104.7242,103.7662,c,m;18,100.0848,c,100.8166,101.8143,103.235,105.1298,103.7662,c,m;18,100.0646,100.1478,101.0034,102.0325,103.4907,105.4932,103.7662,c,m;18,100.0687,100.186,101.061,102.1557,103.7655,105.9059,103.7662,c,m;20,100.0792,100.1719,101.042,102.1045,103.6345,105.6922,105.5667,c,m;20,100.0706,100.1935,101.0737,102.1829,103.8262,105.9971,105.9102,c,m;20,100.0821,100.2397,101.1518,102.3512,104.1357,106.424,106.0072,c,m;22,100.0902,100.2734,101.2095,102.4767,104.3243,106.7449,106.3435,c,m;22,100.102,100.3245,101.2977,102.6701,104.6166,107.19,106.3435,c,m;23,100.108,100.3514,101.3447,102.7739,104.774,107.3999,106.96,c,m;24,100.1167,100.3909,101.4141,102.928,105.0063,107.7134,107.2459,c,m;24,100.1286,100.4467,101.513,103.0897,105.2479,108.1331,107.2459,c,m;25,100.135,100.4775,101.5679,103.1637,105.3834,108.3368,107.7599,c,m;26,100.1455,100.5291,101.6608,103.2897,105.6144,108.6852,107.8851,c,m;27,100.1667,100.6365,101.8562,103.557,106.0805,109.3525,106.8988,c,m;28,100.1544,100.5736,101.7414,103.3996,105.8166,108.9906,109.1958,c,m;28,100.1693,100.6504,101.8817,103.5921,106.1292,109.4331,109.1958,c,m;28,100.1846,100.7314,102.0159,103.7982,106.4159,109.9081,109.1958,c,m;30,100.1988,100.8087,102.088,103.9986,106.6961,110.2255,109.2122,c,m;30,100.2138,100.8922,102.1666,104.1456,107.0031,110.5647,109.2122,c,m;30,100.222,100.939,102.2109,104.2285,107.1392,110.7579,109.7963,c,m"],[50,"8,15.7613,m,m,m,m,m,m,m;10,24,20.0005,30.0004,81.1984,89.1038,97.6986,89.11,80.0001,m;10,26.3126,m,80.7067,89.6048,100.0543,100.2279,c,c,m;10,28.1794,20.0005,84.7041,95.3108,100.1452,100.5156,100.3419,c,m;11,31.2734,23,89.2616,100.0678,100.3431,101.0197,100.6197,c,m;11,86,c,91.608,100.1619,100.6297,101.2851,101.0089,c,m;12,87.5147,79.1283,95.7724,100.2475,100.9367,101.596,101.3009,c,m;12,88.3326,81.1039,100.0818,100.4228,101.1621,102.0526,101.3902,c,m;13,89.3319,83.1328,100.1124,100.5427,101.3026,102.2637,101.9943,c,m;14,90.4721,85.2919,100.1511,100.6987,101.4881,102.5456,102.3112,c,m;14,91.7328,87.6005,100.1993,100.8982,101.729,102.9154,102.5583,c,m;15,94.4622,92.5136,100.33,101.1553,102.2125,103.599,101.3007,c,m;16,100.0487,c,100.4761,101.3305,102.4957,104.0585,101.0732,c,m;16,92.4613,100.0669,100.4333,101.2764,102.4075,103.9347,103.6926,c,m;17,100.0554,c,100.5882,101.4906,102.7944,104.4349,103.3088,c,m;18,100.0654,c,100.6745,101.6142,103.0146,104.7237,103.7662,c,m;18,100.0802,c,100.8069,101.8069,103.2316,105.1295,103.7662,c,m;18,100.0646,100.1439,101.0008,102.0295,103.4877,105.4926,103.7662,c,m;18,100.0642,100.1843,101.0573,102.1513,103.7615,105.9056,103.7662,c,m;20,100.0792,100.1719,101.042,102.1045,103.6345,105.6922,105.5667,c,m;20,100.0661,100.1917,101.0698,102.1781,103.8213,105.9957,105.9102,c,m;20,100.0772,100.2372,101.1472,102.3457,104.132,106.4229,106.0072,c,m;22,100.085,100.2705,101.2044,102.4705,104.3201,106.7436,106.3435,c,m;22,100.0965,100.3208,101.2919,102.6631,104.6119,107.189,106.3435,c,m;23,100.1023,100.3474,101.3384,102.7663,104.7689,107.3986,106.96,c,m;24,100.1107,100.3864,101.4073,102.9196,105.0023,107.7119,107.2459,c,m;24,100.1223,100.4415,101.5054,103.0841,105.2435,108.1319,107.2459,c,m;25,100.1285,100.4718,101.5599,103.1578,105.3785,108.3354,107.7599,c,m;26,100.1388,100.5228,101.652,103.2833,105.6092,108.6837,107.8851,c,m;27,100.1593,100.6289,101.846,103.5496,106.0761,109.3516,106.8988,c,m;28,100.1474,100.5666,101.7318,103.3925,105.8106,108.9885,109.1958,c,m;28,100.1619,100.6425,101.871,103.5842,106.1243,109.4314,109.1958,c,m;28,100.1768,100.7224,102.0099,103.7895,106.4105,109.9063,109.1958,c,m;30,100.1906,100.7987,102.0816,103.9891,106.6902,110.2243,109.2122,c,m;30,100.2051,100.8811,102.1596,104.1387,106.9976,110.5635,109.2122,c,m;30,100.2131,100.9273,102.2035,104.2212,107.134,110.7565,109.7963,c,m"]];
+let spSuParsedRoutes = null;
+const spSuPlanCache = new Map();
+
+const spSuMaxUpgrades = (prestige) => 10 + Math.max(0, Math.floor(prestige || 0));
+const spSuUpgradeMinLv = (u) => (u < 10 ? (u + 1) * 10 : 100 + (u - 9));
+const spSuUpgradeCost = (u) => (u < 10 ? 10 : 1);
+const spSuUpgradeMinSpend = (u) => {
+	const m = spSuUpgradeMinLv(u);
+	return spXpBelow(m) - spXpBelow(m - spSuUpgradeCost(u));
+};
+const spSuLvFactor = (lv) => 1 + (1 - SP_SU_LV_CB(clamp(lv / 40, 0, 1))) * 2;
+const spSuXpMult = (u, od, p) => {
+	const odVal = Math.max(0, Number(od) || 0);
+	const odMult = Math.max(1, Math.min(odVal, Math.pow(odVal, Math.log10(2)) * 2.5));
+	return (1 + 0.1 * u * odMult) * Math.pow(1.1, p);
+};
+
+function spSuBuyUpgrade(s, bonus = 0) {
+	const level = Math.max(0, s.level - spSuUpgradeCost(s.upgrades));
+	const lvXp = spXpForLevel(s.level);
+	const xp = lvXp > 0 ? (s.xp / lvXp) * spXpForLevel(level) : 0;
+	const minSp = spSuUpgradeMinSpend(s.upgrades);
+	const ratio = minSp > 0 ? (spXpBelow(s.level) + s.xp - spXpBelow(level) - xp) / minSp : 0;
+	return {
+		level,
+		xp,
+		upgrades: s.upgrades + 1,
+		overdrive: s.overdrive + (ratio > 1 ? ratio * (1 + bonus) : 0),
+		prestige: s.prestige,
+	};
+}
+
+function spSuCycleCost(start, buyAt, target, bonus) {
+	let s = start;
+	let cost = 0;
+	let mult = spSuXpMult(s.upgrades, s.overdrive, s.prestige);
+	const grow = (lv) => {
+		let at = s.level;
+		let xp = s.xp;
+		while (at < lv) {
+			const left = spXpForLevel(at) - xp;
+			cost += left / Math.max(1e-9, mult * spSuLvFactor(at));
+			at++;
+			xp = 0;
+		}
+		if (at !== s.level) s = { ...s, level: at, xp: 0 };
+	};
+	const bought = [];
+	const maxU = spSuMaxUpgrades(s.prestige);
+	for (const at of buyAt) {
+		if (s.upgrades >= maxU) break;
+		grow(Math.max(at, spSuUpgradeMinLv(s.upgrades)));
+		if (s.xp === 0) {
+			const extra = spXpForLevel(s.level) * 1e-3;
+			cost += extra / Math.max(1e-9, mult * spSuLvFactor(s.level));
+			s = { ...s, xp: extra };
+		}
+		bought.push({ upgrade: s.upgrades + 1, level: s.level });
+		s = spSuBuyUpgrade(s, bonus);
+		mult = spSuXpMult(s.upgrades, s.overdrive, s.prestige);
+	}
+	grow(target);
+	return { cost, bought };
+}
+
+function spSuSearchFarmHelper(start, target, bonus) {
+	const slots = spSuMaxUpgrades(start.prestige) - start.upgrades;
+	let best = spSuCycleCost(start, [], target, bonus);
+	for (let n = 1; n <= slots; n++) {
+		const ks = Array.from({ length: n }, (_, i) => start.upgrades + i);
+		const lo = ks.map((k) => spSuUpgradeMinLv(k));
+		const hi = ks.map((k) => Math.max(target, spSuUpgradeMinLv(k)));
+		for (const init of [lo, hi, ks.map((_, i) => (i < 2 ? lo[i] : hi[i]))]) {
+			let at = [...init];
+			let cost = spSuCycleCost(start, at, target, bonus).cost;
+			for (let improved = true; improved;) {
+				improved = false;
+				for (let i = 0; i < n; i++) {
+					for (const d of [-10, -3, -1, 1, 3, 10]) {
+						const lv = clamp(at[i] + d, lo[i], hi[i]);
+						if (lv === at[i]) continue;
+						const tryAt = [...at];
+						tryAt[i] = lv;
+						const c = spSuCycleCost(start, tryAt, target, bonus).cost;
+						if (c < cost - 1e-9) {
+							at = tryAt;
+							cost = c;
+							improved = true;
+						}
+					}
+				}
+			}
+			const r = spSuCycleCost(start, at, target, bonus);
+			if (r.cost < best.cost) best = r;
+		}
+	}
+	return best;
+}
+
+function spSuEnsureOptRoutes() {
+	if (spSuParsedRoutes) return spSuParsedRoutes;
+	spSuParsedRoutes = SP_SU_OPT_ROUTES_RAW.map(([od, raw]) => ({
+		od,
+		cols: raw.split(";").map((col) => {
+			const toks = col.split(",");
+			const n = parseInt(toks[0], 10);
+			const targets = [];
+			const chained = [];
+			let prev = null;
+			for (let k = 0; k < n; k++) {
+				const minL = spSuUpgradeMinLv(k);
+				if (k < 9) {
+					const t = toks[k + 1];
+					if (t === "c") {
+						const val = prev - spSuUpgradeCost(k - 1);
+						targets.push(val);
+						chained.push(true);
+						prev = val;
+					} else if (t === "m") {
+						const val = minL + 1 / spXpForLevel(minL);
+						targets.push(val);
+						chained.push(false);
+						prev = val;
+					} else {
+						const val = parseFloat(t);
+						targets.push(val);
+						chained.push(false);
+						prev = val;
+					}
+				} else {
+					const val = minL + 1 / spXpForLevel(minL);
+					targets.push(val);
+					chained.push(false);
+					prev = val;
+				}
+			}
+			return { n, targets, chained };
+		}),
+	}));
+	return spSuParsedRoutes;
+}
+
+function spSuSelectOptRoute(prestige, bonus = 0) {
+	const sheets = spSuEnsureOptRoutes();
+	if (!sheets.length || prestige < 0 || prestige >= (sheets[0]?.cols?.length || 0)) return null;
+	const odPct = Math.max(0, bonus * 100);
+	let bestSh = sheets[0];
+	let bestDiff = Math.abs(sheets[0].od - odPct);
+	for (const sh of sheets) {
+		const diff = Math.abs(sh.od - odPct);
+		if (diff < bestDiff) { bestDiff = diff; bestSh = sh; }
+	}
+	return bestSh.cols[prestige] || null;
+}
+
+function spSuFmtLv(lv) {
+	const fl = Math.floor(lv);
+	const frac = lv - fl;
+	if (frac <= 1e-9) return String(fl);
+	if (frac * spXpForLevel(fl) <= 1.5) return `${fl}+`;
+	return lv.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function spGetSkillOverdriveBonus(genetics, skill) {
+	if (!genetics || !skill) return 0;
+	const str = spGetGeneStrength(genetics, skill);
+	if (str <= 0) return 0;
+	const raw = genetics.genes;
+	let bonus = 0;
+	const check = (id, tier) => {
+		if (!id || tier <= 0 || !SP_OVD_GENES.has(id)) return;
+		const cat = SP_7K_GENETICS_CATALOG?.[skill]?.nodes?.find((n) => n.id === id);
+		if (cat) bonus += Number(cat.perTier || 0.05) * tier * str;
+	};
+	if (Array.isArray(raw)) {
+		for (const g of raw) check(g?.id, Number(g?.tier ?? g?.level ?? 0));
+	} else if (raw && typeof raw === "object") {
+		for (const [k, v] of Object.entries(raw)) check(k, Number(v || 0));
+	}
+	return clamp(bonus, 0, 1.5);
+}
+
+function spSmartUpgradeAdvise(skillState, bonus = 0, algo = "farmhelper") {
+	const level = Math.max(0, Math.floor(Number(skillState?.level || 0)));
+	const xp = Math.max(0, Number(skillState?.xp || 0));
+	const upgrades = Math.max(0, Math.floor(Number(skillState?.upgrades || 0)));
+	const overdrive = Math.max(0, Number(skillState?.overdrive || 0));
+	const prestige = Math.max(0, Math.floor(Number(skillState?.prestige || 0)));
+	const target = spPrestigeReqLevel(prestige);
+	const mode = algo === "optimal_routes" ? "optimal_routes" : "farmhelper";
+
+	if (level >= target) {
+		return { mode, prestigeReady: true, buyNow: false, nextStep: null, plan: [], targetLevel: target };
+	}
+
+	const key = `${mode}|${level}|${Math.floor(xp / 100)}|${upgrades}|${Math.round(overdrive * 10)}|${prestige}|${Math.round(bonus * 100)}`;
+	const cached = spSuPlanCache.get(key);
+	if (cached) return cached;
+
+	const state = { level, xp, upgrades, overdrive, prestige };
+	const curAbs = spXpBelow(level) + xp;
+	const maxU = spSuMaxUpgrades(prestige);
+	const canBuyAny = upgrades < maxU && level >= spSuUpgradeMinLv(upgrades);
+
+	let res;
+	if (mode === "optimal_routes") {
+		const route = spSuSelectOptRoute(prestige, bonus);
+		if (route) {
+			const plan = [];
+			for (let k = upgrades; k < route.targets.length; k++) {
+				plan.push({ upgrade: k + 1, level: route.targets[k], chained: Boolean(route.chained[k]) });
+			}
+			const nextStep = plan[0] || null;
+			let buyNow = false;
+			if (canBuyAny && nextStep) {
+				const reqAbs = spXpAtFloatLevel(nextStep.level);
+				const tol = nextStep.chained ? Math.max(2, Math.ceil(0.0002 * spXpForLevel(Math.floor(nextStep.level)))) : 0;
+				buyNow = curAbs + tol >= reqAbs;
+			}
+			res = {
+				mode,
+				prestigeReady: false,
+				buyNow,
+				nextStep,
+				plan,
+				targetLevel: nextStep ? nextStep.level : target,
+			};
+		}
+	}
+
+	if (!res) {
+		const best = spSuSearchFarmHelper(state, target, bonus);
+		const plan = best.bought || [];
+		const nextStep = plan[0] || null;
+		const buyNow = Boolean(canBuyAny && nextStep && level >= Math.floor(nextStep.level));
+		res = {
+			mode,
+			prestigeReady: false,
+			buyNow,
+			nextStep,
+			plan,
+			targetLevel: nextStep ? nextStep.level : target,
+		};
+	}
+
+	if (spSuPlanCache.size > 400) spSuPlanCache.clear();
+	spSuPlanCache.set(key, res);
+	return res;
 }
 
 function spLevelFromLifetimeXp(totalXp) {
@@ -6319,7 +6683,8 @@ function buildOptimalSchedule(data, config) {
 
 	const budgetSec = Math.max(1800, Number(hours) * 3600);
 	const durScale = Number(hours) > 12 ? (Number(hours) / 12) : 1;
-	const gapMin = Math.max(0.05, Number(gapSec || 6) / 60);
+	// Include +4s real client result-screen/load-time cooling margin so simulated Peak never over-promises vs live gameplay!
+	const gapMin = Math.max(0.15, (Number(gapSec || 6) + 4) / 60);
 
 	const hasAccTarget = chosenSkills.includes("accuracy");
 	const hasFocusTarget = chosenSkills.includes("focus");
@@ -6337,11 +6702,11 @@ function buildOptimalSchedule(data, config) {
 	const peakTo = shape.peakTo;
 	const peakSpan = Math.max(10, peakTo - peakFrom);
 
-	// Symmetric Anti-Cold + Anti-Pushing Sweet Band inside [peakFrom, peakTo]:
-	// Centers targetMin right near ~50% Peak with strong cushions above peakFrom (40%) AND below peakTo (60% Pushing)!
-	const safeLo = peakFrom + Math.min(30, peakSpan * (precisionSensitive ? 0.26 : 0.22));
-	const safeHi = peakTo - Math.min(36, peakSpan * 0.28);
-	const targetMin = peakFrom + peakSpan * 0.48;
+	// Rebalanced Anti-Cold + Anti-Pushing Sweet Band inside [peakFrom, peakTo]:
+	// Raised safeLo (+34% cushion above 40% Warming Up) & targetMin (~54% Peak) so long sessions never drift Cold!
+	const safeLo = peakFrom + Math.min(40, peakSpan * (precisionSensitive ? 0.38 : 0.34));
+	const safeHi = peakTo - Math.min(34, peakSpan * 0.24);
+	const targetMin = peakFrom + peakSpan * 0.54;
 
 	const learnedStrainMap = data.strainByKey instanceof Map ? data.strainByKey : new Map();
 	const resolveStrain = (it, primarySkill) => {
@@ -6588,7 +6953,7 @@ function buildOptimalSchedule(data, config) {
 						srcSk,
 						it,
 						st,
-						rankScore: st.strainPerMin * Math.pow(Math.max(1, it.medXpm), 0.35),
+						rankScore: st.strainPerMin * Math.pow(Math.max(1, it.medXpm), 0.35) * (st.measured ? 1.38 : 1.0),
 					});
 				}
 			}
@@ -6801,8 +7166,8 @@ function buildOptimalSchedule(data, config) {
 
 		for (const item of pool) {
 			const used = mapUses.get(item.bid) || 0;
-			// Allow warming helpers to exceed cap slightly ONLY if genuinely Cold and no other warmer remains
-			if (used >= item.cap) continue;
+			// Allow warming helpers to exceed cap ONLY if genuinely Cold/below safeLo so thermal recovery never stalls!
+			if (used >= item.cap && !(item.helperType === "heat" && (isCold || needWarm))) continue;
 
 			if (item.isHelper) {
 				if (item.helperType === "cool" && !(isOverHot || needCool || driftCool || endLoopCoolGuard)) continue;
@@ -6812,7 +7177,9 @@ function buildOptimalSchedule(data, config) {
 
 			const decay = effectiveDecay(item, used);
 			const durMin = Math.max(0.25, item.rawEffDur / 60);
-			const step = stepWarmupMinutes(simMin, item.strainShare, durMin, gapMin, shape, warmGenes);
+			// Conservative -0.04 strainShare margin on unmeasured non-heat maps prevents optimistic drift into Warming up / Cold
+			const effSimStrain = (!item.measured && item.helperType !== "heat") ? clamp(item.strainShare - 0.04, 0, 1) : item.strainShare;
+			const step = stepWarmupMinutes(simMin, effSimStrain, durMin, gapMin, shape, warmGenes);
 			const settledMin = step.settledMin;
 			const nextMin = step.nextMin;
 			const dMin = step.deltaMin;
@@ -6886,6 +7253,12 @@ function buildOptimalSchedule(data, config) {
 					else if (dMin < 0) warmupFactor = 2.4;
 					else if (nextMin <= peakTo - 12) warmupFactor = 0.14;
 					else warmupFactor = 0.006;
+				} else if (driftWarm) {
+					// Approaching lower guardrail (safeLo + 10m): proactively pick warming/neutral maps BEFORE dipping toward Warming Up!
+					if (dMin > 0.25) warmupFactor = 2.8;
+					else if (dMin >= 0) warmupFactor = 1.65;
+					else if (nextMin >= safeLo) warmupFactor = 0.55;
+					else warmupFactor = 0.10;
 				} else if (driftCool) {
 					// Approaching upper guardrail: gently prefer cooling/neutral maps before ever touching safeHi
 					if (dMin < 0) warmupFactor = 2.2;
@@ -7405,862 +7778,546 @@ function exportCsv(data, sortMode) {
 const CSS = `
 :host { all: initial; }
 *, *::before, *::after { box-sizing: border-box; }
-::selection { background: rgb(255 64 137 / 32%); color: #fff; }
-::-webkit-scrollbar { width: 6px; height: 6px; }
+::selection { background: rgb(56 232 214 / 28%); color: #fff; }
+::-webkit-scrollbar { width: 5px; height: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: rgb(255 255 255 / 16%); border-radius: 999px; }
-::-webkit-scrollbar-thumb:hover { background: rgb(255 255 255 / 30%); }
+::-webkit-scrollbar-thumb { background: rgb(170 198 230 / 16%); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgb(56 232 214 / 42%); }
 
 .root {
-	--bg-canvas: #0d0d12;
-	--bg-rail: #13131b;
-	--bg-elev: #191924;
-	--bg-ctrl: #212130;
-	--bg-hover: #29293b;
-	--line: rgb(255 255 255 / 7.5%);
-	--line-strong: rgb(255 255 255 / 14%);
-	--fg-1: #f3f3f8;
-	--fg-2: #b6b7c9;
-	--fg-3: #7c7e96;
-	--rose: #ff4089;
-	--rose-soft: rgb(255 64 137 / 15%);
-	--gold: #f5b841;
-	--gold-soft: rgb(245 184 65 / 15%);
-	--mint: #2dd4a0;
-	--mint-soft: rgb(45 212 160 / 15%);
-	--cyan: #4f9fd8;
-	--cyan-soft: rgb(79 159 216 / 16%);
-	--danger: #f87171;
-	--warn: #fb923c;
+	--bg-canvas: #11161f;
+	--bg-rail: #161c27;
+	--bg-elev: #1c2432;
+	--bg-ctrl: #232d3e;
+	--bg-hover: #2b374b;
+	--line: rgb(186 208 236 / 9%);
+	--line-strong: rgb(186 208 236 / 17%);
+	--fg-1: #dce4ee;
+	--fg-2: #9aa8bc;
+	--fg-3: #6e7f96;
+	--ice: #4cc9be;
+	--ice-soft: rgb(76 201 190 / 12%);
+	--ice-line: rgb(76 201 190 / 38%);
+	--rose: #4cc9be;
+	--rose-soft: rgb(76 201 190 / 12%);
+	--gold: #e5a445;
+	--gold-soft: rgb(229 164 69 / 14%);
+	--mint: #45bf99;
+	--mint-soft: rgb(69 191 153 / 14%);
+	--cyan: #5d94e8;
+	--cyan-soft: rgb(93 148 232 / 14%);
+	--danger: #e06666;
+	--warn: #e28d48;
+	--mono: "Bahnschrift", "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
 	position: absolute; inset: 0;
-	font: 12.5px/1.45 "Exo 2", "Segoe UI", system-ui, -apple-system, "Microsoft YaHei", sans-serif;
+	font: 12.5px/1.45 "Segoe UI", system-ui, -apple-system, "Microsoft YaHei", sans-serif;
 	color: var(--fg-1); -webkit-font-smoothing: antialiased;
 }
 
 .backdrop {
 	position: absolute; inset: 0;
-	background: rgb(5 5 9 / 74%);
-	backdrop-filter: blur(6px);
+	background: rgb(4 6 10 / 76%);
+	backdrop-filter: blur(7px);
 	pointer-events: auto;
 }
 
-/* Main Shell: Left Navigation Rail + Right Full-Height Workspace */
+/* CHRONO-7 Top-Bar 4-Deck Flight Shell */
 .panel {
 	position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-	width: min(1260px, 96vw); height: min(89vh, 870px); max-height: 93vh;
-	display: grid; grid-template-columns: 216px minmax(0, 1fr);
+	width: min(1240px, 95vw); height: min(88vh, 850px); max-height: 92vh;
+	display: flex; flex-direction: column;
 	overflow: hidden; pointer-events: auto;
 	background: var(--bg-canvas);
 	border: 1px solid var(--line-strong);
-	border-radius: 14px;
-	box-shadow: 0 28px 80px rgb(0 0 0 / 82%);
+	border-radius: 10px;
+	box-shadow: 0 32px 90px rgb(0 0 0 / 85%), inset 0 1px 0 rgb(255 255 255 / 5%);
 }
 .panel:focus { outline: none; }
 
-/* Left Rail */
-.rail {
-	background: var(--bg-rail);
-	border-right: 1px solid var(--line);
-	display: flex; flex-direction: column;
-	min-height: 0; overflow: hidden;
+/* 7-Key Signature Emblem (3 white + 1 ice-cyan center + 3 white) */
+.k7-logo {
+	display: inline-flex; align-items: flex-end; gap: 2px; height: 15px; flex-shrink: 0;
 }
-.rail-brand {
-	padding: 14px 14px 12px;
-	border-bottom: 1px solid var(--line);
-	display: flex; flex-direction: column; gap: 5px;
-}
-.brand-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.brand-name {
-	margin: 0; font-size: 16px; font-weight: 800; letter-spacing: -0.02em; color: var(--fg-1);
-	display: inline-flex; align-items: center; gap: 7px;
+.k7-bar { width: 2px; border-radius: 1px; background: rgb(225 236 250 / 72%); }
+.k7-bar.b1, .k7-bar.b7 { height: 8px; }
+.k7-bar.b2, .k7-bar.b6 { height: 11px; }
+.k7-bar.b3, .k7-bar.b5 { height: 13px; }
+.k7-bar.b4 {
+	width: 2.5px; height: 15px; background: var(--ice);
+	box-shadow: 0 0 8px rgb(56 232 214 / 75%);
 }
 .brand-pip {
-	width: 8px; height: 8px; border-radius: 2px; background: var(--rose);
-	transform: rotate(45deg); flex-shrink: 0;
-}
-.brand-sub {
-	font-size: 11px; color: var(--fg-3); display: flex; align-items: center; justify-content: space-between;
-	font-variant-numeric: tabular-nums;
+	width: 6px; height: 6px; border-radius: 1px; background: var(--ice);
+	transform: rotate(45deg); flex-shrink: 0; box-shadow: 0 0 6px rgb(56 232 214 / 55%);
 }
 
-.rail-nav {
-	flex: 1; overflow-y: auto; padding: 10px 8px;
-	display: flex; flex-direction: column; gap: 12px;
+/* Top Flight Bar */
+.c7-topbar {
+	height: 52px; flex-shrink: 0; padding: 0 16px;
+	background: var(--bg-rail); border-bottom: 1px solid var(--line-strong);
+	display: flex; align-items: center; gap: 14px;
 }
-.nav-group { display: flex; flex-direction: column; gap: 2px; }
-.nav-group-label {
-	padding: 0 8px 4px; font-size: 10.5px; font-weight: 700; color: var(--fg-3); letter-spacing: 0.02em;
+.c7-brand { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.c7-brand-title { font-family: var(--mono); font-size: 15px; font-weight: 800; letter-spacing: 0.06em; color: var(--fg-1); }
+.c7-brand-ver {
+	font-family: var(--mono); font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
+	color: var(--ice); background: var(--ice-soft); border: 1px solid var(--ice-line);
 }
-.nav-btn {
-	width: 100%; display: flex; align-items: center; gap: 9px;
-	padding: 7px 10px; border-radius: 8px; border: 1px solid transparent;
-	background: transparent; color: var(--fg-2); font-size: 12.5px; font-weight: 500;
-	text-align: left; cursor: pointer;
-	transition: background 150ms ease, color 150ms ease, border-color 150ms ease;
+.c7-char-tag {
+	font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums;
+	padding-left: 10px; border-left: 1px solid var(--line); white-space: nowrap;
 }
-.nav-btn:hover:not(.on) { background: rgb(255 255 255 / 4.5%); color: var(--fg-1); }
-.nav-btn.on {
-	background: var(--rose-soft);
-	border-color: rgb(255 64 137 / 36%);
-	color: #fff; font-weight: 700;
-}
-.nav-btn.on .ico { color: var(--rose); }
-.nav-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-count {
-	font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
-	background: rgb(255 255 255 / 7%); color: var(--fg-2); font-variant-numeric: tabular-nums;
-}
-.nav-count.hot { background: var(--rose); color: #fff; }
 
-/* Docked Telemetry in Rail (Warm-up Spectrum + Latest Play) */
-.rail-telemetry {
-	padding: 10px 12px; border-top: 1px solid var(--line);
-	background: rgb(0 0 0 / 20%);
-	display: flex; flex-direction: column; gap: 9px;
+/* 4-Deck Switcher */
+.c7-decks {
+	display: inline-flex; align-items: center; gap: 4px;
+	background: #070a0f; border: 1px solid var(--line); border-radius: 7px; padding: 3px;
 }
-.wu-box { display: flex; flex-direction: column; gap: 5px; }
-.wu-head { display: flex; align-items: center; justify-content: space-between; font-size: 11px; }
-.wu-title { color: var(--fg-3); font-weight: 600; }
-.wu-val { font-weight: 700; font-variant-numeric: tabular-nums; }
-.wu-val.st-cold, .wu-val.st-warm { color: var(--cyan); }
-.wu-val.st-peak { color: var(--gold); }
-.wu-val.st-push { color: var(--warn); }
-.wu-val.st-fat { color: #c084fc; }
-.wu-track {
-	position: relative; height: 6px; border-radius: 999px;
-	background: linear-gradient(90deg, #3b82f6 0%, #7dd3fc 32%, #f5b841 50%, #fb923c 75%, #c084fc 100%);
+.c7-deck-btn {
+	position: relative; padding: 6px 14px; border-radius: 5px; border: 1px solid transparent;
+	background: transparent; color: var(--fg-2); font-size: 12.5px; font-weight: 650;
+	display: inline-flex; align-items: center; gap: 7px; cursor: pointer; transition: all 140ms ease;
 }
-.wu-zone {
+.c7-deck-btn:hover:not(.on) { color: var(--fg-1); background: rgb(255 255 255 / 3.5%); }
+.c7-deck-btn.on {
+	background: var(--bg-elev); color: var(--ice); border-color: var(--ice-line);
+	box-shadow: inset 0 -2px 0 var(--ice);
+}
+.c7-deck-badge {
+	font-family: var(--mono); font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 999px;
+	background: rgb(255 255 255 / 8%); color: var(--fg-2);
+}
+.c7-deck-badge.hot { background: var(--gold-soft); color: var(--gold); border: 1px solid rgb(245 165 36 / 40%); }
+
+/* Top-Right Live Thermal Pulse */
+.c7-top-wu {
+	display: inline-flex; align-items: center; gap: 9px;
+	padding: 4px 10px; border-radius: 6px; background: #070a0f; border: 1px solid var(--line);
+	font-family: var(--mono); font-size: 11.5px; font-variant-numeric: tabular-nums;
+}
+.c7-wu-mini-bar {
+	position: relative; width: 64px; height: 5px; border-radius: 999px;
+	background: linear-gradient(90deg, #4c8bf5 0%, #38e8d6 36%, #f5a524 52%, #f2554b 100%);
+}
+.c7-wu-mini-zone {
 	position: absolute; top: -2px; bottom: -2px; left: 40%; width: 20%;
-	border-left: 1px solid rgb(255 255 255 / 45%);
-	border-right: 1px solid rgb(255 255 255 / 45%);
-	pointer-events: none;
+	border-left: 1px solid rgb(255 255 255 / 50%); border-right: 1px solid rgb(255 255 255 / 50%);
 }
-.wu-needle {
-	position: absolute; top: -3px; width: 4px; height: 12px; border-radius: 2px;
-	background: #fff; transform: translateX(-50%);
-	box-shadow: 0 1px 4px rgb(0 0 0 / 85%);
+.c7-wu-mini-pin {
+	position: absolute; top: -3px; width: 3px; height: 11px; border-radius: 1px;
+	background: #fff; transform: translateX(-50%); box-shadow: 0 0 5px #000;
 }
 
-.latest-mini {
-	padding-top: 8px; border-top: 1px solid var(--line);
-	display: flex; flex-direction: column; gap: 3px; font-size: 11px;
-}
-.latest-mini-top { display: flex; align-items: center; justify-content: space-between; color: var(--fg-3); }
-.latest-mini-song {
-	font-weight: 600; color: var(--fg-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.latest-mini-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-
-.rail-foot {
-	padding: 8px 10px; border-top: 1px solid var(--line);
-	display: flex; align-items: center; gap: 6px;
-}
-.rail-foot .btn { flex: 1; justify-content: center; padding: 5px 6px; font-size: 11px; }
-
-/* Right Workspace */
 .workspace {
-	display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+	display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden;
 	background: var(--bg-canvas); position: relative;
 }
-.ws-header {
-	height: 48px; flex-shrink: 0;
-	padding: 0 16px; border-bottom: 1px solid var(--line);
-	background: var(--bg-rail);
+
+.c7-subbar {
+	height: 42px; flex-shrink: 0; padding: 0 18px;
+	background: rgb(15 20 29 / 76%); border-bottom: 1px solid var(--line);
 	display: flex; align-items: center; gap: 10px;
 }
-.ws-heading { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1; overflow: hidden; }
-.ws-title { margin: 0; font-size: 14.5px; font-weight: 700; color: var(--fg-1); white-space: nowrap; }
-.ws-sub {
-	font-size: 11.5px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+
+/* Dual-Pane Split Workspace */
+.c7-split {
+	display: grid; grid-template-columns: minmax(0, 1fr) 328px;
+	flex: 1; min-height: 0; overflow: hidden;
+}
+.c7-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.c7-side {
+	background: var(--bg-rail); border-left: 1px solid var(--line);
+	display: flex; flex-direction: column; min-height: 0; overflow-y: auto;
+	padding: 14px; gap: 12px;
+}
+.c7-pod {
+	background: var(--bg-elev); border: 1px solid var(--line); border-radius: 8px;
+	padding: 11px 12px; display: flex; flex-direction: column; gap: 9px;
+}
+.c7-pod-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; font-weight: 700; color: var(--fg-3); }
+.c7-pod-title { color: var(--fg-2); font-weight: 700; font-size: 11.5px; display: inline-flex; align-items: center; gap: 6px; }
+
+/* Autopilot Thermal Wave Banner */
+.c7-wave-box {
+	padding: 12px 18px 10px; border-bottom: 1px solid var(--line);
+	background: linear-gradient(180deg, rgb(16 22 32 / 90%), rgb(10 13 19 / 90%));
+	display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
+}
+.c7-hero-kpis { display: flex; align-items: baseline; gap: 20px; flex-wrap: wrap; }
+.c7-hkpi { display: inline-flex; align-items: baseline; gap: 6px; }
+.c7-hkpi-v { font-family: var(--mono); font-size: 18px; font-weight: 800; color: var(--fg-1); font-variant-numeric: tabular-nums; }
+.c7-hkpi-v.ice { color: var(--ice); }
+.c7-hkpi-v.gold { color: var(--gold); }
+.c7-hkpi-v.mint { color: var(--mint); }
+.c7-hkpi-v.danger { color: var(--danger); }
+.c7-hkpi-k { font-size: 11px; color: var(--fg-3); }
+.c7-wave-svg { width: 100%; height: 56px; display: block; overflow: visible; }
+
+/* 2x5 Piano-Key Skill Paddles */
+.c7-key-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.c7-key {
+	display: flex; align-items: center; justify-content: space-between; gap: 6px;
+	padding: 6.5px 9px; border-radius: 6px;
+	background: var(--bg-canvas); border: 1px solid var(--line); color: var(--fg-2);
+	cursor: pointer; text-align: left; transition: all 130ms ease;
+}
+.c7-key:hover { border-color: var(--line-strong); color: var(--fg-1); }
+.c7-key.on {
+	background: var(--ice-soft); border-color: var(--ice-line); color: #fff;
+	box-shadow: inset 2px 0 0 var(--ice);
+}
+.c7-key-name { font-size: 12px; font-weight: 700; display: inline-flex; align-items: baseline; gap: 4px; }
+.c7-key-sub { font-size: 10px; color: var(--fg-3); font-weight: 500; }
+.c7-key.on .c7-key-sub { color: var(--ice); }
+.c7-key-val { font-family: var(--mono); font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; display: inline-flex; align-items: center; gap: 5px; }
+.c7-key.on .c7-key-val { color: var(--gold); font-weight: 700; }
+
+/* Progression Deck: 2x5 Skill Instrument Cards */
+.c7-sk-cards {
+	display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+	padding: 14px 18px; overflow-y: auto; align-content: start; flex: 1;
+}
+.c7-sk-card {
+	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 8px;
+	padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+	cursor: pointer; transition: border-color 140ms ease, background 140ms ease;
+}
+.c7-sk-card:hover { border-color: var(--line-strong); background: var(--bg-elev); }
+.c7-sk-card.sel { border-color: var(--ice-line); background: rgb(56 232 214 / 6%); box-shadow: inset 2px 0 0 var(--ice); }
+.c7-sk-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.c7-sk-title { font-size: 13.5px; font-weight: 750; color: var(--fg-1); display: inline-flex; align-items: center; gap: 6px; }
+.c7-sk-lv { font-family: var(--mono); font-size: 19px; font-weight: 800; color: var(--fg-1); font-variant-numeric: tabular-nums; }
+.c7-sk-mid { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.c7-sk-eta { font-family: var(--mono); font-size: 13px; font-weight: 700; color: var(--ice); font-variant-numeric: tabular-nums; }
+.c7-sk-track { width: 100%; height: 4px; border-radius: 999px; background: rgb(255 255 255 / 7%); overflow: hidden; }
+.c7-sk-fill { height: 100%; border-radius: 999px; background: var(--ice); transition: width 200ms ease; }
+.c7-sk-fill.ready { background: var(--mint); }
+
+/* Circular 10-Node SVG 7K Gene Astrolabe */
+.c7-astro-layout {
+	display: grid; grid-template-columns: 348px minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden;
+}
+.c7-astro-pane {
+	background: var(--bg-rail); border-right: 1px solid var(--line);
+	padding: 14px; display: flex; flex-direction: column; align-items: center; gap: 10px; overflow-y: auto;
+}
+.c7-astro-svg { width: 300px; height: 300px; display: block; overflow: visible; flex-shrink: 0; }
+
+/* Single-Strip Magnetic Telemetry HUD */
+.c7-hud {
+	position: fixed; z-index: 25; pointer-events: auto; user-select: none;
+	background: rgb(18 23 33 / 92%);
+	border: 1px solid var(--line-strong); border-left: 2.5px solid var(--ice);
+	border-radius: 7px;
+	box-shadow: 0 12px 30px rgb(0 0 0 / 68%);
+	backdrop-filter: blur(10px);
+	color: var(--fg-1); transform-origin: top left;
+}
+.c7-hud.dragging { border-color: var(--ice); box-shadow: 0 18px 42px rgb(0 0 0 / 85%), 0 0 0 1px var(--ice); transition: none; }
+.c7-hud.snapped { border-left-color: var(--mint); }
+.c7-hud-bar {
+	height: 32px; padding: 0 11px;
+	display: flex; align-items: center; gap: 9px;
+	cursor: grab; white-space: nowrap; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums;
+	touch-action: none;
+}
+.c7-hud-bar:active:not(.locked) { cursor: grabbing; }
+.c7-hud-bar.locked { cursor: default; }
+.c7-hud-sep { width: 1px; height: 12px; background: var(--line-strong); flex-shrink: 0; }
+.c7-hud-drawer {
+	border-top: 1px solid var(--line);
+	padding: 8px 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 10px;
+	min-width: 176px; max-width: 480px; font-size: 11.5px;
 }
 
-/* Collapsible Inline Settings Drawer */
-.settings-drawer {
-	padding: 8px 16px; background: #151520; border-bottom: 1px solid var(--line-strong);
-	display: flex; flex-direction: column; gap: 7px; font-size: 11.5px;
-}
-.settings-row {
-	display: flex; align-items: center; gap: 9px; flex-wrap: wrap;
-}
-.settings-row + .settings-row {
-	padding-top: 7px; border-top: 1px solid var(--line);
-}
-.cache-meter {
-	width: 68px; height: 5px; border-radius: 999px; background: rgb(255 255 255 / 8%);
-	overflow: hidden; flex-shrink: 0;
-}
-.cache-fill {
-	height: 100%; border-radius: 999px;
-	background: linear-gradient(90deg, var(--cyan), var(--mint));
-	transition: width 220ms ease;
-}
-
-/* Buttons & Form Controls */
+/* Shared Buttons, Inputs & Clean Tables */
 button {
 	font: inherit; color: inherit; cursor: pointer;
-	border: 1px solid transparent; border-radius: 7px; background: none;
+	border: 1px solid transparent; border-radius: 6px; background: none;
 	padding: 5px 10px; display: inline-flex; align-items: center; gap: 5px;
-	transition: background 150ms ease, border-color 150ms ease, color 150ms ease;
+	transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
-	outline: 2px solid var(--rose); outline-offset: 1px;
+	outline: 1.5px solid var(--ice); outline-offset: 1px;
 }
-button:disabled { opacity: 0.4; cursor: default; }
+button:disabled { opacity: 0.38; cursor: default; }
 .ico { flex-shrink: 0; display: inline-block; vertical-align: middle; }
 
-.btn {
-	background: var(--bg-ctrl); border-color: var(--line-strong);
-	color: var(--fg-1); font-size: 11.5px; font-weight: 600; white-space: nowrap;
-}
-.btn:hover:not(:disabled) { background: var(--bg-hover); border-color: rgb(255 255 255 / 24%); }
-.btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
-.btn-active {
-	background: var(--rose-soft); border-color: rgb(255 64 137 / 48%); color: #fff;
-}
-.btn-accent {
-	background: rgb(255 64 137 / 11%); border-color: rgb(255 64 137 / 34%); color: #ff8ab5; font-weight: 600;
-}
-.btn-accent:hover:not(:disabled) {
-	background: var(--rose); border-color: var(--rose); color: #fff;
-}
-.btn-primary {
-	background: var(--rose); border-color: rgb(255 255 255 / 16%); color: #fff; font-weight: 700;
-}
-.btn-primary:hover:not(:disabled) { background: #ff5797; }
-.btn-green {
-	background: #138a63; border-color: rgb(45 212 160 / 45%); color: #fff; font-weight: 700;
-}
-.btn-green:hover:not(:disabled) { background: #17a375; }
-.btn-ghost {
-	background: transparent; border-color: transparent; color: var(--fg-2); padding: 4px 8px;
-}
+.btn { background: var(--bg-ctrl); border-color: var(--line-strong); color: var(--fg-1); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.btn:hover:not(:disabled) { background: var(--bg-hover); border-color: rgb(180 208 240 / 28%); }
+.btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
+.btn-active { background: var(--ice-soft); border-color: var(--ice-line); color: var(--ice); }
+.btn-accent { background: var(--ice-soft); border-color: var(--ice-line); color: var(--ice); font-weight: 650; }
+.btn-accent:hover:not(:disabled) { background: var(--ice); color: #041014; }
+.btn-primary { background: var(--ice); border-color: transparent; color: #041214; font-weight: 800; }
+.btn-primary:hover:not(:disabled) { background: #5cf2e2; }
+.btn-green { background: #169c74; border-color: rgb(44 212 164 / 45%); color: #fff; font-weight: 700; }
+.btn-green:hover:not(:disabled) { background: #1cb386; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--fg-2); padding: 4px 8px; }
 .btn-ghost:hover:not(:disabled) { background: rgb(255 255 255 / 6%); color: var(--fg-1); }
-.close-btn {
-	padding: 5px 8px; color: var(--fg-3); border-radius: 7px;
-}
-.close-btn:hover { background: rgb(248 113 113 / 16%); color: #fca5a5; }
+.close-btn { padding: 5px 7px; color: var(--fg-3); border-radius: 6px; }
+.close-btn:hover { background: rgb(242 85 75 / 16%); color: #fca5a5; }
 
 .seg {
 	display: inline-flex; align-items: center;
-	background: #09090d; border: 1px solid var(--line-strong);
-	border-radius: 7px; padding: 2px; gap: 1px;
+	background: #070a0f; border: 1px solid var(--line-strong);
+	border-radius: 6px; padding: 2px; gap: 2px;
 }
-.seg button {
-	padding: 3px 9px; font-size: 11.5px; color: var(--fg-3); border-radius: 5px; font-weight: 600;
-}
+.seg button { padding: 3px 9px; font-size: 11.5px; color: var(--fg-3); border-radius: 4px; font-weight: 650; }
 .seg button:hover:not(.on) { color: var(--fg-1); }
-.seg button.on { background: var(--bg-hover); color: #fff; }
+.seg button.on { background: var(--bg-ctrl); color: var(--ice); border-color: rgb(56 232 214 / 28%); }
 
-input[type="text"], select {
+input[type="text"], input[type="number"], .inp, select {
 	font: inherit; font-size: 12px; color: var(--fg-1);
-	background: #09090d; border: 1px solid var(--line-strong);
-	border-radius: 7px; padding: 5px 10px;
+	background: #070a0f; border: 1px solid var(--line-strong);
+	border-radius: 6px; padding: 5px 9px;
 }
-input[type="text"]:focus, select:focus, textarea.code-box:focus {
-	outline: none; border-color: var(--rose);
-}
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--ice); }
 select { max-width: 310px; }
-textarea.code-box {
-	width: 100%; min-height: 92px; max-height: 170px; resize: vertical;
-	font: 11.5px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
-	color: var(--fg-1); background: #09090d; border: 1px solid var(--line-strong);
-	border-radius: 8px; padding: 8px 10px;
+textarea.code-box, .cfg-import-area {
+	width: 100%; min-height: 86px; max-height: 170px; resize: vertical;
+	font: 11.5px/1.45 var(--mono); color: var(--fg-1);
+	background: #070a0f; border: 1px solid var(--line-strong); border-radius: 6px; padding: 8px 10px;
 }
 
-/* Badges & Pills */
 .badge {
 	display: inline-flex; align-items: center; gap: 4px;
-	font-size: 10.5px; font-weight: 700; padding: 1.5px 7px; border-radius: 999px;
-	background: var(--rose-soft); color: #ff85b3; border: 1px solid rgb(255 64 137 / 34%);
+	font-family: var(--mono); font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 4px;
+	background: var(--ice-soft); color: var(--ice); border: 1px solid var(--ice-line);
 	font-variant-numeric: tabular-nums;
 }
-.badge-new { background: var(--mint-soft); color: #6ee7b7; border-color: rgb(45 212 160 / 38%); }
+.badge-new { background: var(--mint-soft); color: #6ee7b7; border-color: rgb(44 212 164 / 38%); }
 .pill {
 	display: inline-flex; align-items: center; gap: 4px;
-	padding: 1.5px 6.5px; border-radius: 5px; font-size: 11px; font-weight: 600;
-	background: rgb(25 25 36 / 75%); border: 1px solid rgb(255 255 255 / 9.5%); color: var(--fg-2);
+	padding: 1.5px 6.5px; border-radius: 4px; font-size: 11px; font-weight: 600;
+	background: rgb(22 30 43 / 80%); border: 1px solid var(--line); color: var(--fg-2);
 	white-space: nowrap; font-variant-numeric: tabular-nums;
 }
-.pill-xp { color: var(--gold); border-color: rgb(245 184 65 / 32%); background: var(--gold-soft); }
-.pill-rose { color: #ff85b3; border-color: rgb(255 64 137 / 34%); background: var(--rose-soft); }
-.pill-pass { color: #6ee7b7; border-color: rgb(45 212 160 / 38%); background: var(--mint-soft); }
-.pill-risk { color: #fde047; border-color: rgb(234 179 8 / 38%); background: rgb(234 179 8 / 13%); }
-.pill-fluke { color: #fdba74; border-color: rgb(249 115 22 / 40%); background: rgb(249 115 22 / 14%); }
-.pill-fail { color: #fca5a5; border-color: rgb(248 113 113 / 40%); background: rgb(248 113 113 / 14%); }
+.pill-xp { color: var(--gold); border-color: rgb(245 165 36 / 34%); background: var(--gold-soft); }
+.pill-rose { color: var(--ice); border-color: var(--ice-line); background: var(--ice-soft); }
+.pill-pass { color: #6ee7b7; border-color: rgb(44 212 164 / 38%); background: var(--mint-soft); }
+.pill-risk { color: #fde047; border-color: rgb(234 179 8 / 38%); background: rgb(234 179 8 / 12%); }
+.pill-fluke { color: #fdba74; border-color: rgb(245 132 38 / 40%); background: rgb(245 132 38 / 14%); }
+.pill-fail { color: #fca5a5; border-color: rgb(242 85 75 / 40%); background: rgb(242 85 75 / 14%); }
 .pill-unk { color: var(--fg-3); border-color: var(--line); background: var(--bg-rail); }
+.pill-ovd { color: #8fd3ff; border-color: rgb(76 139 245 / 34%); background: var(--cyan-soft); }
 
 .sdot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
-.sdot-imm { background: var(--cyan); }
+.sdot-imm { background: var(--ice); }
 .sdot-mb { background: var(--gold); }
 .sdot-pass { background: var(--mint); }
 .sdot-risk { background: #fde047; }
 .sdot-fluke { background: var(--warn); }
 .sdot-fail { background: var(--danger); }
 
-/* Horizontal Metric Strip (strictly single-line, zero multi-banner wrapping) */
 .metric-bar {
 	display: flex; align-items: center; gap: 0; flex-wrap: nowrap;
 	overflow-x: auto; scrollbar-width: none;
-	padding: 7px 16px; background: #101017; border-bottom: 1px solid var(--line);
+	padding: 7px 18px; background: #0c1018; border-bottom: 1px solid var(--line);
 }
 .metric-bar::-webkit-scrollbar { display: none; }
 .metric-item {
 	display: flex; align-items: baseline; gap: 6px; flex-shrink: 0;
-	padding: 2px 13px 2px 0; margin-right: 13px;
-	border-right: 1px solid var(--line);
+	padding: 2px 14px 2px 0; margin-right: 14px; border-right: 1px solid var(--line);
 }
 .metric-item:last-of-type { border-right: none; }
 .metric-k { font-size: 11px; color: var(--fg-3); white-space: nowrap; }
-.metric-v { font-size: 13.5px; font-weight: 800; color: var(--fg-1); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.metric-v { font-family: var(--mono); font-size: 14px; font-weight: 800; color: var(--fg-1); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .metric-v.v-gold { color: var(--gold); }
 .metric-v.v-mint { color: var(--mint); }
-.metric-v.v-rose { color: #ff7aa8; }
+.metric-v.v-rose { color: var(--ice); }
+
 .hint-chip {
 	display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
-	padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
-	background: rgb(245 184 65 / 11%); border: 1px solid rgb(245 184 65 / 28%); color: #fcd34d;
+	padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600;
+	background: var(--gold-soft); border: 1px solid rgb(245 165 36 / 30%); color: #fcd34d;
 	cursor: help; white-space: nowrap;
 }
-.hint-chip.is-ok {
-	background: rgb(45 212 160 / 10%); border-color: rgb(45 212 160 / 26%); color: #6ee7b7;
-}
-.stat-plain {
-	font-size: 11.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.stat-mult {
-	font-size: 11.5px; font-weight: 700; color: var(--gold); font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.heat-txt {
-	font-size: 11px; font-weight: 500; color: var(--fg-2); white-space: nowrap;
-}
-.reason-cell {
-	max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-	font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums;
-}
+.hint-chip.is-ok { background: var(--mint-soft); border-color: rgb(44 212 164 / 30%); color: #6ee7b7; }
+.stat-plain { font-family: var(--mono); font-size: 11.5px; color: var(--fg-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.stat-mult { font-family: var(--mono); font-size: 11.5px; font-weight: 700; color: var(--gold); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.heat-txt { font-size: 11px; color: var(--fg-2); white-space: nowrap; }
+.reason-cell { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--fg-3); }
 
-/* Control Surface & Skill Matrix */
-.ctrl-bar {
-	padding: 9px 16px; background: var(--bg-rail); border-bottom: 1px solid var(--line);
-	display: flex; flex-direction: column; gap: 8px;
-}
+.ctrl-bar { padding: 9px 18px; background: var(--bg-rail); border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
 .ctrl-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ctrl-label { font-size: 11px; font-weight: 700; color: var(--fg-3); min-width: 56px; }
+.ctrl-label { font-size: 11px; font-weight: 700; color: var(--fg-3); }
 .spacer { flex: 1; }
-.meta-bar { font-size: 11.5px; color: var(--fg-3); }
-
-.deck-grid {
-	display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px;
-	padding: 10px 16px; background: var(--bg-rail); border-bottom: 1px solid var(--line);
-}
-.deck-pane {
-	display: flex; flex-direction: column; gap: 7px; min-width: 0;
-}
-.deck-pane + .deck-pane {
-	padding-left: 12px; border-left: 1px solid var(--line);
-}
-.pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pane-title { font-size: 11.5px; font-weight: 700; color: var(--fg-2); display: inline-flex; align-items: center; gap: 8px; }
-.legend-row { display: inline-flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--fg-3); font-weight: 500; }
+.legend-row { display: inline-flex; align-items: center; gap: 8px; font-size: 10.5px; color: var(--fg-3); }
 .legend-item { display: inline-flex; align-items: center; gap: 4px; }
 
-.skill-grid {
-	display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; width: 100%;
-}
+.skill-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; width: 100%; }
 .skill-chip {
-	display: flex; align-items: center; justify-content: space-between; gap: 3px;
-	padding: 5px 6px; border-radius: 7px; text-align: left;
+	display: flex; align-items: center; justify-content: space-between; gap: 4px;
+	padding: 5px 8px; border-radius: 6px; text-align: left;
 	background: var(--bg-elev); border: 1px solid var(--line); color: var(--fg-2);
 }
 .skill-chip:hover { background: var(--bg-ctrl); border-color: var(--line-strong); color: var(--fg-1); }
-.skill-chip.on {
-	background: var(--rose-soft); border-color: rgb(255 64 137 / 55%); color: #fff;
-}
-.skill-chip-main { display: flex; align-items: baseline; gap: 3px; min-width: 0; overflow: hidden; }
-.skill-en { font-size: 11px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.skill-zh { font-size: 10px; color: var(--fg-3); white-space: nowrap; flex-shrink: 0; }
-.skill-chip.on .skill-zh { color: #ffb3cf; }
+.skill-chip.on { background: var(--ice-soft); border-color: var(--ice-line); color: #fff; }
+.skill-chip-main { display: flex; align-items: baseline; gap: 4px; min-width: 0; overflow: hidden; }
+.skill-en { font-size: 11.5px; font-weight: 700; white-space: nowrap; }
+.skill-zh { font-size: 10px; color: var(--fg-3); white-space: nowrap; }
+.skill-chip.on .skill-zh { color: var(--ice); }
 .skill-meta { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
-.skill-cnt { font-size: 10px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.skill-chip.on .skill-cnt { color: #ffd1e1; }
+.skill-cnt { font-family: var(--mono); font-size: 10px; color: var(--fg-3); }
 
-/* Notice Banner */
 .notice-strip {
-	padding: 6px 16px; background: rgb(45 212 160 / 9%); border-bottom: 1px solid rgb(45 212 160 / 25%);
+	padding: 6px 18px; background: rgb(44 212 164 / 9%); border-bottom: 1px solid rgb(44 212 164 / 26%);
 	display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px;
 }
-.notice-strip.err { background: rgb(248 113 113 / 10%); border-bottom-color: rgb(248 113 113 / 28%); }
-.status-ok { color: #6ee7b7; font-size: 11.5px; font-weight: 600; }
-.status-err { color: #fca5a5; font-size: 11.5px; font-weight: 600; }
+.notice-strip.err { background: rgb(242 85 75 / 11%); border-bottom-color: rgb(242 85 75 / 30%); }
+.status-ok { color: #6ee7b7; font-weight: 600; }
+.status-err { color: #fca5a5; font-weight: 600; }
 
-/* Data Tables (Maximized Viewport) */
-.table-wrap { overflow: auto; flex: 1; min-height: 0; padding: 0 16px 14px; background: var(--bg-canvas); }
+.table-wrap { overflow: auto; flex: 1; min-height: 0; padding: 0 18px 16px; background: var(--bg-canvas); }
 table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
 th {
 	position: sticky; top: 0; z-index: 2;
-	background: rgb(13 13 18 / 96%); backdrop-filter: blur(6px);
-	color: var(--fg-3); font-size: 11px; font-weight: 700; letter-spacing: 0.01em;
+	background: rgb(10 13 19 / 96%); backdrop-filter: blur(6px);
+	color: var(--fg-3); font-size: 10.5px; font-weight: 700; letter-spacing: 0.03em;
 	text-align: left; padding: 10px 10px 8px;
 	border-bottom: 1px solid var(--line-strong); white-space: nowrap;
 }
-td {
-	padding: 8.5px 10px; border-bottom: 1px solid rgb(255 255 255 / 4.2%); vertical-align: middle;
-}
-tbody tr:hover td { background: rgb(255 255 255 / 3.2%); }
-tbody tr.row-live td { background: rgb(255 64 137 / 8%); }
-.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td { padding: 9.5px 10px; border-bottom: 1px solid rgb(180 208 240 / 4.5%); vertical-align: middle; }
+tbody tr { transition: background 100ms ease; }
+tbody tr:hover td { background: rgb(56 232 214 / 3.5%); }
+tbody tr.row-sel td { background: rgb(56 232 214 / 8%); }
+tbody tr.row-live td { background: rgb(56 232 214 / 10%); }
+.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ctr { text-align: center; white-space: nowrap; }
-.rank { font-weight: 800; color: var(--fg-3); font-variant-numeric: tabular-nums; width: 36px; }
+.rank { font-family: var(--mono); font-weight: 800; color: var(--fg-3); width: 34px; }
 .rank-1 { color: var(--gold); }
-.rank-2 { color: #e2e8f0; }
-.rank-3 { color: #fdba74; }
-.map-name { font-size: 12.5px; font-weight: 650; line-height: 1.35; color: var(--fg-1); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.map-ver { margin-top: 2px; font-size: 11px; color: rgb(156 159 184 / 78%); max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.xp-main { font-size: 13px; font-weight: 750; color: var(--gold); font-variant-numeric: tabular-nums; }
-.pp-main { font-size: 13px; font-weight: 750; color: #ff7aa8; font-variant-numeric: tabular-nums; }
-.mint-main { font-size: 13px; font-weight: 750; color: var(--mint); font-variant-numeric: tabular-nums; }
-.xp-sub { font-size: 11px; color: rgb(156 159 184 / 80%); font-variant-numeric: tabular-nums; }
+.rank-2 { color: var(--ice); }
+.rank-3 { color: #93c5fd; }
+.map-name { font-size: 12.5px; font-weight: 650; line-height: 1.35; color: var(--fg-1); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.map-ver { margin-top: 2px; font-size: 11px; color: var(--fg-3); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.xp-main { font-family: var(--mono); font-size: 13.5px; font-weight: 750; color: var(--gold); font-variant-numeric: tabular-nums; }
+.pp-main { font-family: var(--mono); font-size: 13.5px; font-weight: 750; color: var(--ice); font-variant-numeric: tabular-nums; }
+.mint-main { font-family: var(--mono); font-size: 13.5px; font-weight: 750; color: var(--mint); font-variant-numeric: tabular-nums; }
+.xp-sub { font-size: 11px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
 
-.tag-mb { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
-.mb-immune { background: var(--cyan-soft); color: #93c5fd; border: 1px solid rgb(79 159 216 / 38%); }
-.mb-fresh { background: var(--mint-soft); color: #6ee7b7; border: 1px solid rgb(45 212 160 / 35%); }
-.mb-warm { background: var(--gold-soft); color: #fcd34d; border: 1px solid rgb(245 184 65 / 38%); }
-.mb-hot { background: rgb(248 113 113 / 14%); color: #fca5a5; border: 1px solid rgb(248 113 113 / 38%); }
-.cliff { display: inline-block; margin-left: 5px; font-size: 10px; padding: 0 5px; border-radius: 4px; background: var(--gold-soft); color: var(--gold); }
-.outdated { display: inline-block; margin-left: 5px; font-size: 10px; padding: 0 5px; border-radius: 4px; background: rgb(248 113 113 / 15%); color: #fca5a5; }
+.tag-mb { display: inline-flex; align-items: center; gap: 4px; padding: 1.5px 7px; border-radius: 4px; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.mb-immune { background: var(--cyan-soft); color: #93c5fd; border: 1px solid rgb(76 139 245 / 35%); }
+.mb-fresh { background: var(--mint-soft); color: #6ee7b7; border: 1px solid rgb(44 212 164 / 35%); }
+.mb-warm { background: var(--gold-soft); color: #fcd34d; border: 1px solid rgb(245 165 36 / 35%); }
+.mb-hot { background: rgb(242 85 75 / 14%); color: #fca5a5; border: 1px solid rgb(242 85 75 / 35%); }
+.cliff { display: inline-block; margin-left: 5px; font-size: 10px; padding: 0 5px; border-radius: 3px; background: var(--gold-soft); color: var(--gold); }
+.outdated { display: inline-block; margin-left: 5px; font-size: 10px; padding: 0 5px; border-radius: 3px; background: rgb(242 85 75 / 15%); color: #fca5a5; }
 
-.wu-inline {
-	display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
-	font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums;
+.mini-meter { width: 56px; height: 3.5px; border-radius: 999px; background: rgb(255 255 255 / 8%); overflow: hidden; margin-left: auto; margin-top: 3px; }
+.mini-fill { height: 100%; border-radius: 999px; }
+
+.io-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 14px 18px; overflow: auto; flex: 1; }
+.io-pane, .gene-card, .settings-card, .svg-card {
+	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
 }
-.wu-cold, .wu-warm { background: var(--cyan-soft); color: #93c5fd; }
-.wu-peak { background: var(--gold-soft); color: var(--gold); }
-.wu-push { background: rgb(251 146 60 / 16%); color: #fdba74; }
-.wu-fat { background: rgb(192 132 252 / 16%); color: #d8b4fe; }
-
-/* Share Studio Two-Column Layout */
-.io-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 14px 16px; overflow: auto; flex: 1; }
-.io-pane {
-	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 11px;
-	padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; align-self: start;
-}
+.io-pane { padding: 13px 14px; display: flex; flex-direction: column; gap: 10px; align-self: start; }
 .io-title { font-size: 12.5px; font-weight: 700; color: var(--fg-1); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-
-/* Empty States */
-.empty {
-	padding: 48px 24px; text-align: center; color: var(--fg-3);
-	display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 460px; margin: 0 auto;
+.gene-card-head, .settings-card-head {
+	padding: 9px 14px; background: rgb(255 255 255 / 2%); border-bottom: 1px solid var(--line);
+	display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
+.gene-card-title, .settings-card-title { font-size: 12px; font-weight: 700; color: var(--fg-1); display: inline-flex; align-items: center; gap: 7px; }
+.gene-card-sub, .settings-card-sub { font-size: 11px; color: var(--fg-3); }
+
+.empty { padding: 48px 24px; text-align: center; color: var(--fg-3); display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 440px; margin: 0 auto; }
 .empty-title { font-size: 13.5px; font-weight: 700; color: var(--fg-2); }
 .empty-desc { font-size: 12px; line-height: 1.55; color: var(--fg-3); }
 
-/* Draggable Edge-Docking Auto-Tuck Floating Launcher */
+/* Floating Edge Launcher with 7-Key Signature */
 .launcher {
 	position: fixed; pointer-events: auto; z-index: 50020;
 	height: 30px; padding: 0 11px; font-size: 12px; font-weight: 700; color: var(--fg-1);
-	background: linear-gradient(180deg, rgb(25 25 36 / 95%), rgb(16 16 23 / 95%));
-	border: 1px solid rgb(255 255 255 / 15%);
-	box-shadow: 0 10px 26px rgb(0 0 0 / 62%), inset 0 1px 0 rgb(255 255 255 / 8%);
+	background: rgb(12 16 24 / 95%);
+	border: 1px solid var(--line-strong);
+	box-shadow: 0 10px 28px rgb(0 0 0 / 70%);
 	backdrop-filter: blur(8px);
-	display: inline-flex; align-items: center; gap: 7px;
+	display: inline-flex; align-items: center; gap: 8px;
 	cursor: grab; user-select: none; touch-action: none; white-space: nowrap;
-	font-variant-numeric: tabular-nums;
-	transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.08), opacity 0.18s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+	font-family: var(--mono); font-variant-numeric: tabular-nums;
+	transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.08), opacity 0.18s ease, border-color 0.15s ease;
 }
 .launcher.side-left {
-	left: 0; border-left: none; border-radius: 0 999px 999px 0; padding: 0 9px 0 12px;
-	flex-direction: row-reverse;
-	transform: translateX(calc(-100% + 26px)); opacity: 0.82;
+	left: 0; border-left: none; border-radius: 0 6px 6px 0;
+	flex-direction: row-reverse; transform: translateX(calc(-100% + 34px)); opacity: 0.88;
 }
 .launcher.side-right {
-	right: 0; border-right: none; border-radius: 999px 0 0 999px; padding: 0 12px 0 9px;
-	flex-direction: row;
-	transform: translateX(calc(100% - 26px)); opacity: 0.82;
-}
-.launcher.is-playing .brand-pip {
-	box-shadow: 0 0 8px rgb(255 64 137 / 75%);
+	right: 0; border-right: none; border-radius: 6px 0 0 6px;
+	flex-direction: row; transform: translateX(calc(100% - 34px)); opacity: 0.88;
 }
 .launcher.side-left:hover, .launcher.side-right:hover, .launcher.expanded, .launcher.dragging {
-	transform: translateX(0); opacity: 1;
-	border-color: rgb(255 64 137 / 62%);
-	box-shadow: 0 12px 28px rgb(0 0 0 / 72%), 0 0 0 1px rgb(255 64 137 / 20%);
-	color: #fff;
+	transform: translateX(0); opacity: 1; border-color: var(--ice-line); color: #fff;
 }
 .launcher.dragging { cursor: grabbing; transition: none; }
-.launcher-time { font-size: 12.5px; font-weight: 800; letter-spacing: 0.02em; color: #fff; }
-.launcher-sep { width: 3px; height: 3px; border-radius: 999px; background: rgb(255 255 255 / 28%); }
-.launcher-sub { font-size: 11px; font-weight: 700; color: var(--fg-2); letter-spacing: 0.01em; }
+.launcher-time { font-size: 12.5px; font-weight: 800; color: var(--ice); }
+.launcher-sep { width: 3px; height: 3px; border-radius: 999px; background: var(--line-strong); }
+.launcher-sub { font-size: 11px; font-weight: 700; color: var(--fg-2); }
+.sentinel-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--gold); box-shadow: 0 0 8px var(--gold); flex-shrink: 0; }
 
-/* Skills, Prestige & Genes Sub-Views & Micro-Meters */
-.lv-cell { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 3px; min-width: 64px; }
-.lv-row { display: inline-flex; align-items: baseline; gap: 4px; }
-.lv-pct { font-size: 10px; font-weight: 600; color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.lv-bar { width: 58px; height: 3.5px; border-radius: 999px; background: rgb(255 255 255 / 8%); overflow: hidden; }
-.lv-fill { height: 100%; border-radius: 999px; background: var(--rose); }
-.lv-fill.is-ready { background: var(--mint); }
-.stat-cluster { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex-wrap: nowrap; }
-.pill-ovd { color: #8fd3ff; border-color: rgb(79 159 216 / 32%); background: rgb(79 159 216 / 12%); }
-.eta-stack { display: inline-flex; flex-direction: column; align-items: center; gap: 2px; }
-.eta-meta { font-size: 10.5px; color: var(--fg-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
-
-.genes-wrap { padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 12px; }
-.gene-card {
-	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
-}
-.gene-card-head {
-	padding: 9px 14px; background: rgb(255 255 255 / 2.2%); border-bottom: 1px solid var(--line);
-	display: flex; align-items: center; justify-content: space-between; gap: 10px;
-}
-.gene-card-title { font-size: 12px; font-weight: 700; color: var(--fg-1); display: inline-flex; align-items: center; gap: 7px; }
-.gene-card-sub { font-size: 11px; color: var(--fg-3); }
-.mini-meter {
-	width: 56px; height: 3.5px; border-radius: 999px; background: rgb(255 255 255 / 8%);
-	overflow: hidden; margin-left: auto; margin-top: 3px;
-}
-.mini-fill { height: 100%; border-radius: 999px; }
-.phys-tag {
-	display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px;
-	font-size: 10.5px; font-weight: 600; color: #8fd3ff;
-	background: rgb(79 159 216 / 12%); border: 1px solid rgb(79 159 216 / 24%);
-	font-variant-numeric: tabular-nums;
-}
-.sync-pill {
-	display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--fg-3);
-}
-
-/* Toasts & Guide Modal */
+/* Toasts, Guide & Settings */
 .offline-toast {
 	position: absolute; z-index: 30; pointer-events: auto;
 	width: min(380px, 92vw); padding: 14px 16px;
-	background: rgb(19 19 27 / 97%);
-	border: 1px solid var(--line-strong); border-radius: 12px;
-	box-shadow: 0 22px 54px rgb(0 0 0 / 78%);
-	backdrop-filter: blur(10px);
+	background: rgb(14 19 28 / 97%); border: 1px solid var(--line-strong); border-left: 3px solid var(--ice);
+	border-radius: 8px; box-shadow: 0 22px 54px rgb(0 0 0 / 82%); backdrop-filter: blur(10px);
 }
 .offline-toast.pos-top-right { top: 18px; right: 18px; }
 .offline-toast.pos-center { top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(430px, 92vw); }
 .toast-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .toast-title { font-size: 13.5px; font-weight: 700; color: #fff; }
-.toast-hero {
-	display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
-	padding: 9px 12px; margin: 7px 0 9px; border-radius: 9px;
-	background: var(--bg-canvas); border: 1px solid var(--line);
-}
-.toast-xp { font-size: 20px; font-weight: 800; color: var(--gold); font-variant-numeric: tabular-nums; }
+.toast-hero { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 9px 12px; margin: 7px 0 9px; border-radius: 6px; background: var(--bg-canvas); border: 1px solid var(--line); }
+.toast-xp { font-family: var(--mono); font-size: 20px; font-weight: 800; color: var(--gold); }
 .toast-sub { font-size: 11.5px; color: var(--fg-2); }
 .toast-skills { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 9px; }
 .toast-actions { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
+.sentinel-toast-badge-danger { background: rgb(242 85 75 / 18%); border-color: rgb(242 85 75 / 45%); color: #fca5a5; }
+.sentinel-toast-badge-warn { background: var(--gold-soft); border-color: rgb(245 165 36 / 45%); color: var(--gold); }
+.sentinel-toast-badge-ok { background: var(--mint-soft); border-color: rgb(44 212 164 / 45%); color: var(--mint); }
 
-.guide-overlay {
-	position: absolute; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center;
-	background: rgb(5 5 9 / 76%); backdrop-filter: blur(5px); pointer-events: auto;
-}
-.guide-modal {
-	width: min(760px, 92vw); max-height: 84vh; display: flex; flex-direction: column; overflow: hidden;
-	background: var(--bg-rail); border: 1px solid var(--line-strong); border-radius: 13px;
-	box-shadow: 0 28px 72px rgb(0 0 0 / 82%);
-}
-.guide-head {
-	padding: 12px 16px; border-bottom: 1px solid var(--line);
-	display: flex; align-items: center; gap: 8px;
-}
+.guide-overlay { position: absolute; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center; background: rgb(4 6 10 / 78%); backdrop-filter: blur(5px); pointer-events: auto; }
+.guide-modal { width: min(720px, 92vw); max-height: 84vh; display: flex; flex-direction: column; overflow: hidden; background: var(--bg-rail); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: 0 28px 72px rgb(0 0 0 / 85%); }
+.guide-head { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 9px; }
 .guide-body { overflow: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
-.guide-steps {
-	background: var(--bg-canvas); border: 1px solid rgb(45 212 160 / 32%); border-radius: 10px;
-	padding: 10px 13px; display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--fg-2);
-}
-.guide-steps b { color: var(--mint); font-size: 12px; }
-.guide-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.guide-item {
-	background: var(--bg-elev); border: 1px solid var(--line); border-radius: 9px;
-	padding: 9px 11px; display: flex; flex-direction: column; gap: 3px;
-}
+.guide-steps { background: var(--bg-canvas); border: 1px solid var(--ice-line); border-radius: 8px; padding: 10px 13px; display: flex; flex-direction: column; gap: 5px; font-size: 11.5px; color: var(--fg-2); }
+.guide-steps b { color: var(--ice); font-size: 12px; }
+.guide-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.guide-item { background: var(--bg-elev); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; }
 .guide-item b { font-size: 12px; color: var(--fg-1); }
 .guide-item span { font-size: 11.5px; color: var(--fg-3); line-height: 1.45; }
 
-/* Floating In-Game HUD Widgets (Judgements / Now Playing / Next Level) */
-.hud-card {
-	position: fixed; z-index: 20; width: 236px; pointer-events: auto;
-	background: linear-gradient(180deg, rgb(20 20 30 / 95%) 0%, rgb(13 13 20 / 96%) 100%);
-	border: 1px solid rgb(255 255 255 / 13%);
-	border-top: 1px solid rgb(255 64 137 / 34%);
-	border-radius: 7px;
-	clip-path: polygon(0 0, 100% 0, 100% calc(100% - 11px), calc(100% - 11px) 100%, 0 100%);
-	box-shadow: 0 14px 36px rgb(0 0 0 / 74%), inset 0 1px 0 rgb(255 255 255 / 6%);
-	backdrop-filter: blur(10px);
-	color: var(--fg-1);
-	transform-origin: top left;
-	user-select: none;
-	transition: border-color 140ms ease, box-shadow 140ms ease;
-}
-.hud-card:hover {
-	border-color: rgb(255 255 255 / 22%);
-	border-top-color: rgb(255 64 137 / 62%);
-}
-.hud-card.dragging {
-	border-color: rgb(255 64 137 / 68%);
-	box-shadow: 0 18px 44px rgb(0 0 0 / 84%), 0 0 0 1px rgb(255 64 137 / 26%);
-	transition: none;
-}
-.hud-card.dragging.snapped {
-	border-color: rgb(45 212 160 / 72%);
-	border-top-color: rgb(45 212 160 / 90%);
-	box-shadow: 0 18px 44px rgb(0 0 0 / 84%), 0 0 0 1px rgb(45 212 160 / 34%);
-}
-.hud-card.is-collapsed {
-	clip-path: polygon(0 0, 100% 0, 100% calc(100% - 7px), calc(100% - 7px) 100%, 0 100%);
-}
-.hud-mini-line {
-	padding: 5px 10px 6px; font-size: 11px; color: var(--fg-2); font-weight: 600;
-	white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums;
-}
-.hud-tp-segs {
-	position: relative; display: grid; grid-template-columns: 18fr 22fr 20fr 40fr; gap: 3px;
-	height: 8px; align-items: center; margin: 2px 0;
-}
-.hud-tp-seg {
-	height: 5px; border-radius: 2px; background: rgb(255 255 255 / 9%);
-	transition: background 180ms ease;
-}
-.hud-tp-seg.active-cold { background: rgb(96 165 250 / 55%); }
-.hud-tp-seg.active-warm { background: rgb(245 184 65 / 55%); }
-.hud-tp-seg.active-peak { background: rgb(45 212 160 / 55%); }
-.hud-tp-seg.active-push { background: rgb(251 146 60 / 60%); }
-.hud-tp-seg.active-fat { background: rgb(248 113 113 / 65%); }
-.hud-tp-needle {
-	position: absolute; top: -1px; bottom: -1px; width: 2.5px; border-radius: 2px;
-	background: var(--rose); box-shadow: 0 0 7px rgb(255 64 137 / 85%);
-	transform: translateX(-50%); pointer-events: none;
-}
-
-/* Genetics Ring Switch Simulator (Symmetric 5x2 Grid for 10 7K Skills) */
-.ring-sim-body { padding: 11px 14px 13px; display: flex; flex-direction: column; gap: 10px; }
-.ring-sim-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.ring-chip-grid {
-	display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px;
-}
-.adv-caps-row {
-	display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-	padding: 6px 8px; border-radius: 7px; background: rgb(0 0 0 / 26%); border: 1px solid var(--line);
-}
-.mech-hint-strip {
-	padding: 5px 16px; background: rgb(245 184 65 / 7%); border-bottom: 1px solid rgb(245 184 65 / 20%);
-	display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--fg-2);
-}
-.ring-chip {
-	position: relative; display: flex; flex-direction: column; gap: 3px; padding: 7px 9px;
-	border-radius: 8px; border: 1px solid var(--line); background: var(--bg-canvas);
-	color: var(--fg-2); cursor: pointer; text-align: left; transition: all 140ms ease;
-}
-.ring-chip:hover { border-color: var(--line-strong); color: var(--fg-1); }
-.ring-chip.is-pick {
-	background: linear-gradient(180deg, rgb(255 64 137 / 18%), rgb(255 64 137 / 8%));
-	border-color: rgb(255 64 137 / 62%); color: #fff;
-	box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
-}
-.ring-chip.is-adj {
-	background: rgb(45 212 160 / 8%);
-	border-color: rgb(45 212 160 / 38%); color: var(--fg-1);
-}
-.ring-chip-top { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11.5px; font-weight: 700; }
-.ring-chip-sub { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 10px; color: var(--fg-3); font-variant-numeric: tabular-nums; }
-.ring-delta-up { color: var(--mint); font-weight: 700; }
-.ring-delta-dn { color: #ff7a90; font-weight: 700; }
-.ring-sim-summary {
-	display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-	padding: 8px 10px; border-radius: 8px; background: var(--bg-canvas); border: 1px solid var(--line);
-	font-size: 11.5px; color: var(--fg-2);
-}
-
-/* Settings JSON Migration Panel */
-.cfg-import-box {
-	display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 8px;
-	background: var(--bg-canvas); border: 1px solid var(--line-strong);
-}
-.cfg-import-area {
-	width: 100%; min-height: 74px; max-height: 150px; resize: vertical;
-	padding: 7px 9px; border-radius: 6px; border: 1px solid var(--line);
-	background: var(--bg-ctrl); color: var(--fg-1); font-family: ui-monospace, Consolas, monospace; font-size: 11px;
-	outline: none;
-}
-.cfg-import-area:focus { border-color: rgb(255 64 137 / 55%); }
-
-/* Session XP Bar Chart & Progress Timeline SVG (#4) */
-.chart-wrap {
-	padding: 12px 16px 18px; display: flex; flex-direction: column; gap: 12px;
-	overflow-y: auto; flex: 1; min-height: 0;
-}
-.kpi-row {
-	display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px;
-}
-.kpi-box {
-	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 9px;
-	padding: 9px 12px; display: flex; flex-direction: column; gap: 3px;
-}
-.kpi-k { font-size: 10.5px; color: var(--fg-3); letter-spacing: 0.03em; }
-.kpi-v { font-size: 16px; font-weight: 800; color: var(--fg-1); font-variant-numeric: tabular-nums; }
-.kpi-v.rose { color: #ff8ab7; }
+.chart-wrap, .settings-page { padding: 14px 18px 20px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; flex: 1; min-height: 0; }
+.kpi-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.kpi-box { background: var(--bg-rail); border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; display: flex; flex-direction: column; gap: 3px; }
+.kpi-k { font-size: 10.5px; color: var(--fg-3); }
+.kpi-v { font-family: var(--mono); font-size: 17px; font-weight: 800; color: var(--fg-1); }
+.kpi-v.rose { color: var(--ice); }
 .kpi-v.mint { color: var(--mint); }
 .kpi-v.gold { color: var(--gold); }
-.svg-card {
-	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 10px;
-	padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 8px;
-}
-.svg-head {
-	display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-}
+.svg-card { padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 8px; }
+.svg-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .svg-title { font-size: 12px; font-weight: 700; color: var(--fg-1); display: inline-flex; align-items: center; gap: 6px; }
-.svg-readout {
-	font-size: 11px; color: var(--fg-2); font-variant-numeric: tabular-nums;
-	background: var(--bg-canvas); border: 1px solid var(--line); border-radius: 6px;
-	padding: 3px 9px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.svg-canvas { width: 100%; height: 176px; display: block; overflow: visible; }
-.sentinel-dot {
-	width: 7px; height: 7px; border-radius: 999px; background: var(--gold);
-	box-shadow: 0 0 8px rgb(245 184 65 / 90%); flex-shrink: 0;
-}
-.sentinel-toast-badge-danger { background: rgb(248 113 113 / 18%); border-color: rgb(248 113 113 / 45%); color: #fca5a5; }
-.sentinel-toast-badge-warn { background: rgb(245 184 65 / 16%); border-color: rgb(245 184 65 / 45%); color: var(--gold); }
-.sentinel-toast-badge-ok { background: rgb(45 212 160 / 16%); border-color: rgb(45 212 160 / 45%); color: var(--mint); }
-.hud-head {
-	display: flex; align-items: center; justify-content: space-between; gap: 6px;
-	padding: 6px 9px 5px 10px;
-	background: rgb(255 255 255 / 2%);
-	border-bottom: 1px solid rgb(255 255 255 / 6.5%);
-	cursor: grab;
-}
-.hud-head.locked { cursor: default; }
-.hud-card.dragging .hud-head { cursor: grabbing; }
-.hud-title-wrap { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.hud-pip {
-	width: 5px; height: 5px; border-radius: 1.5px; background: var(--rose);
-	transform: rotate(45deg); flex-shrink: 0; opacity: 0.85;
-}
-.hud-title {
-	font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase;
-	color: var(--fg-2);
-}
-.hud-live-dot {
-	width: 6px; height: 6px; border-radius: 999px; background: var(--mint);
-	box-shadow: 0 0 7px rgb(45 212 160 / 85%); flex-shrink: 0;
-}
-.hud-close {
-	width: 18px; height: 18px; border-radius: 4px; border: none; background: transparent;
-	color: var(--fg-3); display: inline-flex; align-items: center; justify-content: center;
-	cursor: pointer; padding: 0; transition: color 120ms ease, background 120ms ease;
-}
-.hud-close:hover { color: #fca5a5; background: rgb(248 113 113 / 15%); }
-.hud-body { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 6px; }
-.hud-sub {
-	font-size: 11px; color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.hud-jlist { display: flex; flex-direction: column; gap: 2.5px; font-variant-numeric: tabular-nums; }
-.hud-jitem {
-	position: relative; display: flex; align-items: baseline; justify-content: space-between;
-	padding: 1.5px 5px; border-radius: 3px; overflow: hidden;
-}
-.hud-jbar {
-	position: absolute; inset: 0 auto 0 0; pointer-events: none;
-	border-radius: 3px; opacity: 0.11; transition: width 220ms ease;
-}
-.hud-jname { position: relative; font-size: 10px; font-weight: 800; letter-spacing: 0.06em; }
-.hud-jval { position: relative; font-size: 12px; font-weight: 800; text-align: right; color: var(--fg-1); }
-.hud-divider { height: 1px; background: rgb(255 255 255 / 7%); margin: 2px 0; }
-.hud-foot-row {
-	display: flex; align-items: center; justify-content: space-between; gap: 6px;
-	font-size: 11.5px; color: var(--fg-2); font-variant-numeric: tabular-nums;
-}
-.hud-np-song {
-	font-size: 12.5px; font-weight: 800; color: #fff;
-	white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.hud-pbar {
-	width: 100%; height: 4.5px; border-radius: 999px; background: rgb(255 255 255 / 11%);
-	overflow: hidden;
-}
-.hud-pfill {
-	height: 100%; border-radius: 999px;
-	background: linear-gradient(90deg, #ff4089 0%, #ff82b2 100%);
-	box-shadow: 0 0 8px rgb(255 64 137 / 45%);
-	transition: width 260ms linear;
-}
-.hud-nl-list { display: flex; flex-direction: column; gap: 4px; font-variant-numeric: tabular-nums; }
-.hud-nl-row {
-	display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: baseline;
-	font-size: 11.5px; padding: 1px 0;
-}
-.hud-nl-sk { color: var(--fg-1); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.hud-nl-lv { color: var(--fg-3); font-size: 11px; }
-.hud-nl-eta { color: #ff8ab7; font-weight: 800; text-align: right; }
-.hud-nl-eta.is-this-map {
-	color: #ffb3d1; background: rgb(255 64 137 / 16%); border: 1px solid rgb(255 64 137 / 32%);
-	padding: 0 5px; border-radius: 4px; font-size: 10.5px;
-}
-.hud-nl-eta.is-ready { color: var(--mint); }
-.hud-nl-note { font-size: 10.5px; color: var(--fg-3); margin-top: 1px; }
+.svg-readout { font-family: var(--mono); font-size: 11px; color: var(--fg-2); background: var(--bg-canvas); border: 1px solid var(--line); border-radius: 5px; padding: 3px 9px; }
+.svg-canvas { width: 100%; height: 172px; display: block; overflow: visible; }
 
-/* Dedicated Settings Center Tab */
-.settings-page {
-	flex: 1; min-height: 0; overflow-y: auto; padding: 14px 18px 20px;
-	display: flex; flex-direction: column; gap: 12px;
-}
-.settings-toast {
-	padding: 7px 12px; border-radius: 8px; font-size: 11.5px; font-weight: 600;
-	background: rgb(45 212 160 / 12%); border: 1px solid rgb(45 212 160 / 34%); color: #6ee7b7;
-	display: flex; align-items: center; gap: 7px;
-}
-.settings-banner {
-	padding: 10px 14px; border-radius: 10px;
-	background: linear-gradient(90deg, rgb(255 64 137 / 10%), rgb(25 25 36 / 65%));
-	border: 1px solid rgb(255 64 137 / 24%);
-	display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-}
-.settings-grid {
-	display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start;
-}
-.settings-card {
-	background: var(--bg-rail); border: 1px solid var(--line); border-radius: 11px;
-	display: flex; flex-direction: column; overflow: hidden;
-}
-.settings-card-head {
-	padding: 10px 14px; background: rgb(255 255 255 / 2.2%); border-bottom: 1px solid var(--line);
-	display: flex; align-items: center; justify-content: space-between; gap: 8px;
-}
-.settings-card-title { font-size: 12.5px; font-weight: 700; color: var(--fg-1); display: inline-flex; align-items: center; gap: 7px; }
-.settings-card-sub { font-size: 11px; color: var(--fg-3); }
+.settings-toast { padding: 7px 12px; border-radius: 6px; font-size: 11.5px; font-weight: 600; background: var(--mint-soft); border: 1px solid rgb(44 212 164 / 35%); color: #6ee7b7; display: flex; align-items: center; gap: 7px; }
+.settings-banner { padding: 10px 14px; border-radius: 8px; background: var(--bg-rail); border: 1px solid var(--ice-line); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
 .settings-card-body { padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 10px; }
-.setting-item {
-	display: flex; align-items: center; justify-content: space-between; gap: 12px;
-	padding-bottom: 8px; border-bottom: 1px solid rgb(255 255 255 / 4.5%);
-}
+.setting-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid rgb(180 208 240 / 5%); }
 .setting-item:last-child { padding-bottom: 0; border-bottom: none; }
 .setting-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .setting-title { font-size: 12px; font-weight: 600; color: var(--fg-1); }
 .setting-desc { font-size: 11px; color: var(--fg-3); line-height: 1.4; }
-.switch-btn {
-	min-width: 56px; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
-	border: 1px solid var(--line-strong); background: var(--bg-ctrl); color: var(--fg-3);
-	cursor: pointer; flex-shrink: 0; transition: all 140ms ease;
-}
-.switch-btn.on {
-	background: var(--rose-soft); border-color: rgb(255 64 137 / 55%); color: #ff8ab7;
-}
-.switch-btn:hover { color: #fff; }
+.switch-btn { min-width: 54px; padding: 3px 10px; border-radius: 4px; font-size: 11px; font-weight: 700; border: 1px solid var(--line-strong); background: var(--bg-ctrl); color: var(--fg-3); }
+.switch-btn.on { background: var(--ice-soft); border-color: var(--ice-line); color: var(--ice); }
+.cfg-import-box { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border-radius: 6px; background: var(--bg-canvas); border: 1px solid var(--line-strong); }
 
-/* Responsive Collapse (< 900px) */
-@media (max-width: 900px) {
-	.panel { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
-	.rail { border-right: none; border-bottom: 1px solid var(--line); }
-	.rail-brand, .rail-telemetry, .rail-foot { display: none; }
-	.rail-nav { flex-direction: row; overflow-x: auto; padding: 6px 10px; gap: 4px; }
-	.nav-group { flex-direction: row; gap: 4px; }
-	.nav-group-label { display: none; }
-	.nav-btn { width: auto; white-space: nowrap; padding: 5px 9px; }
-	.deck-grid, .io-grid, .guide-grid, .settings-grid { grid-template-columns: 1fr; }
-	.deck-pane + .deck-pane { padding-left: 0; border-left: none; padding-top: 8px; border-top: 1px solid var(--line); }
-	.skill-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-	.ring-chip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 920px) {
+	.c7-split, .c7-astro-layout, .io-grid, .guide-grid, .settings-grid { grid-template-columns: 1fr; }
+	.c7-side { border-left: none; border-top: 1px solid var(--line); }
+	.c7-sk-cards { grid-template-columns: 1fr; }
+	.c7-char-tag { display: none; }
 }
 `;
 
@@ -8268,6 +8325,10 @@ tbody tr.row-live td { background: rgb(255 64 137 / 8%); }
 let React;
 const h = (type, props, ...kids) => React.createElement(type, props, ...kids);
 const grabFocus = (e) => e.currentTarget.focus({ preventScroll: true });
+
+function Brand7Key() {
+	return h("span", { className: "k7-logo", "aria-hidden": "true" }, [1, 2, 3, 4, 5, 6, 7].map((n) => h("span", { key: n, className: `k7-bar b${n}` })));
+}
 
 function Icon({ name, size = 14 }) {
 	const p = {
@@ -8324,7 +8385,7 @@ const NAV_GROUPS = [
 	},
 ];
 
-function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlaylistsChanged, onNotifyAction, onJumpTab }) {
+function PlannerTab({ data, refreshCfg, chartVersion, focusSkillReq, onClearFocusSkill, onPlaylistsChanged, onNotifyAction }) {
 	const defaultTargets = ["focus", "sv", "memory", "accuracy"];
 	const [targets, setTargets] = React.useState(() => defaultTargets.filter((s) => data.skills.includes(s)));
 	const initHours = [4, 8, 12, 24].includes(Number(refreshCfg?.defaultPlanHours)) ? Number(refreshCfg.defaultPlanHours) : 12;
@@ -8333,45 +8394,31 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 	const [minMaps, setMinMaps] = React.useState(10);
 	const [maxNonImm, setMaxNonImm] = React.useState([3, 6, 8].includes(Number(refreshCfg?.defaultMaxNonImm)) ? Number(refreshCfg.defaultMaxNonImm) : 6);
 	const [maxImm, setMaxImm] = React.useState([5, 10, 15, 20].includes(Number(refreshCfg?.defaultMaxImm)) ? Number(refreshCfg.defaultMaxImm) : 10);
-	const [showAdvCaps, setShowAdvCaps] = React.useState(false);
+	const [showMore, setShowMore] = React.useState(false);
 	const [plName, setPlName] = React.useState(`[SkillPilot] ${initHours}h Peak Optimal`);
 	const [saving, setSaving] = React.useState(false);
 	const [note, setNote] = React.useState(null);
 	const [lastBackupCode, setLastBackupCode] = React.useState("");
 	const [copied, setCopied] = React.useState(false);
-	const [deckOpen, setDeckOpen] = React.useState(true);
+	const [viewSrc, setViewSrc] = React.useState("plan"); // plan | check
+	const [checkPlId, setCheckPlId] = React.useState("__live_queue__");
+	const [selIdx, setSelIdx] = React.useState(null);
+	const [chartVer, setChartVer] = React.useState(0);
 
 	React.useEffect(() => {
 		if (focusSkillReq?.skill && data.skills.includes(focusSkillReq.skill)) {
 			const sk = focusSkillReq.skill;
-			const en = SKILL_SHORT[sk]?.[0] || sk;
 			setTargets([sk]);
-			setPlName(`[SkillPilot] ${en} 转生冲刺单`);
-			setNote({ ok: true, text: `已锁定单技能【${SKILL_LABELS[sk] || sk}】专属转生/冲级编排，确认曲目后点击右侧「新建歌单」即可一键落盘！` });
+			setViewSrc("plan");
+			setPlName(`[SkillPilot] ${SKILL_SHORT[sk]?.[0] || sk} Rush`);
 			onClearFocusSkill?.();
 		}
 	}, [focusSkillReq?.ts]);
 
-	const toggleTarget = (sk) => {
-		setTargets((prev) => (prev.includes(sk) ? prev.filter((x) => x !== sk) : [...prev, sk]));
-		setNote(null);
-	};
-
 	const dynamicWeakSkills = React.useMemo(() => spComputeWeakSkillPreset(data), [data]);
-
-	const applyPreset = (preset) => {
-		if (preset === "weak7k") setTargets(dynamicWeakSkills);
-		else if (preset === "svmem") setTargets(["sv", "memory"].filter((s) => data.skills.includes(s)));
-		else if (preset === "accfoc") setTargets(["accuracy", "focus"].filter((s) => data.skills.includes(s)));
-		else if (preset === "immune") setTargets(data.skills.filter((s) => data.immuneSet.has(s)));
-		else if (preset === "all") setTargets([...data.skills]);
-		else if (preset === "clear") setTargets([]);
-		setNote(null);
-	};
-
 	const rateBounds = React.useMemo(() => spUnlockedRateBounds(data), [data]);
-
 	const nativeGapSec = Math.max(2, Math.round(Number(data?.clientSettings?.autopilotDelay ?? 3) + 2));
+
 	const plan = React.useMemo(
 		() => buildOptimalSchedule(data, {
 			targetSkills: targets,
@@ -8386,64 +8433,96 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 		[data, targets, hours, keepPeak, minMaps, maxNonImm, maxImm, nativeGapSec],
 	);
 
-	const doSave = async () => {
-		setSaving(true);
-		setNote(null);
-		setLastBackupCode("");
-		setCopied(false);
-		try {
-			const res = await saveNativePlaylist({
-				name: plName,
-				entries: plan.entries,
-				characterId: data.characterId,
-				ruleset: data.ruleset,
-				overwrite: false,
-			});
-			setNote({
-				ok: true,
-				text: `已写入不重名新歌单「${res.name}」（#${res.id} · ${res.count} 条 / ${plan.totalRuns || res.count} 局，已持久化落盘）。重启一次游戏即可在 By Playlist 加载。`,
-			});
-			onNotifyAction?.({
-				title: `已新建歌单「${res.name}」· 重启游戏生效`,
-				body: `已写入 ${res.count} 条排布（共 ${plan.totalRuns || res.count} 局，完整包含倍速 / Mods / 单曲重复次数并强制落盘 IndexedDB）。重启一次 oss!idle 后在 By Playlist 点开即可挂机。`,
-				backupCode: "",
-			});
-			onPlaylistsChanged?.();
-		} catch (e) {
-			setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
-		} finally {
-			setSaving(false);
+	const liveQueue = React.useMemo(() => readLiveQueueReadOnly(data?.ruleset), [data?.ruleset, data?.updatedAt]);
+	const savedAndLiveList = React.useMemo(() => {
+		const base = data?.nativePlaylists || [];
+		if (liveQueue?.entries?.length) {
+			return [{ id: "__live_queue__", name: `实时队列 (${liveQueue.loopMode})`, entries: liveQueue.entries }, ...base];
 		}
-	};
+		return base;
+	}, [data?.nativePlaylists, liveQueue]);
 
-	const activePl = React.useMemo(() => {
-		const list = data?.nativePlaylists || [];
-		if (!list.length) return null;
-		return list.find((p) => p.id === data?.activePlaylistId) || list[0] || null;
-	}, [data?.nativePlaylists, data?.activePlaylistId]);
+	const targetPlaylistForEval = React.useMemo(() => {
+		if (viewSrc === "plan") return { id: "__plan__", name: plName, entries: plan.entries };
+		return savedAndLiveList.find((p) => String(p.id) === String(checkPlId)) || savedAndLiveList[0] || { id: "__empty__", name: "", entries: [] };
+	}, [viewSrc, plName, plan.entries, savedAndLiveList, checkPlId]);
+
+	React.useEffect(() => {
+		const list = targetPlaylistForEval?.entries || [];
+		if (!list.length) return;
+		const missing = list.map((e) => e.bid).filter((id) => id && !chartCache.has(id));
+		if (!missing.length) return;
+		let alive = true;
+		ensureChartsLoaded(missing).then((n) => {
+			if (alive && n > 0) setChartVer((v) => v + 1);
+		});
+		return () => { alive = false; };
+	}, [targetPlaylistForEval?.id, targetPlaylistForEval?.entries?.length]);
+
+	const passThermalCtx = React.useMemo(() => {
+		const shape = data?.warmProfile?.shape || spWarmShape(Number(data?.skillDetails?.stamina?.upgrades || 0), data?.warmProfile?.warmGenes || {});
+		const startMin = data?.warmup?.live && Number.isFinite(data?.warmup?.minutes) ? Number(data.warmup.minutes) : shape.minutesAtBar(0.5);
+		const physKeys = SP_PHYSICAL_SKILLS.mania7k;
+		const physLvs = physKeys.map((k) => Number(data?.skillDetails?.[k]?.level || 0)).filter((v) => v > 0);
+		const avgPhysLv = physLvs.length ? physLvs.reduce((a, b) => a + b, 0) / physLvs.length : 100;
+		const focusEffLv = spGetFocusEffLevel("mania7k", data?.skillDetails);
+		return {
+			ruleset: "mania7k", shape, warmGenes: data?.warmProfile?.warmGenes || {}, startMin,
+			safeSr: data?.passStats?.safeSr || 0, xpPace: data?.xpPace || null, avgPhysLv,
+			focusDrift: focusEffLv != null ? spFocusDriftModel(focusEffLv) : null,
+			rateBounds,
+		};
+	}, [data, rateBounds]);
+
+	const evalRes = React.useMemo(
+		() => evaluatePlaylistPassFail(targetPlaylistForEval, data?.passStats, data?.livePred, passThermalCtx),
+		[targetPlaylistForEval, data?.passStats, data?.livePred, passThermalCtx, chartVer, chartVersion],
+	);
+
+	const livePl = React.useMemo(() => resolveLiveHotTarget(data), [data?.nativePlaylists, data?.activePlaylistId, data?.activePlaylistSource]);
+	const [targetPlId, setTargetPlId] = React.useState(() => (livePl ? String(livePl.id) : ""));
+
+	React.useEffect(() => {
+		if (livePl) {
+			setTargetPlId(String(livePl.id));
+		} else {
+			setTargetPlId((prev) => {
+				if (!prev) return "";
+				const exists = (data?.nativePlaylists || []).some((p) => String(p.id) === String(prev));
+				return exists ? prev : "";
+			});
+		}
+	}, [livePl?.id, data?.nativePlaylists]);
+
+	const selectedPl = React.useMemo(() => {
+		if (!targetPlId) return null;
+		return (data?.nativePlaylists || []).find((p) => String(p.id) === String(targetPlId)) || null;
+	}, [data?.nativePlaylists, targetPlId]);
+	const isTargetLive = Boolean(livePl && selectedPl && selectedPl.id === livePl.id);
 
 	const doOverwriteActive = async () => {
-		if (!plan.entries.length || !activePl) return;
+		if (!plan.entries.length) return;
+		if (!selectedPl) {
+			await doSaveNew();
+			return;
+		}
 		setSaving(true);
 		setNote(null);
 		try {
 			const res = await overwritePlaylistById({
-				playlistId: activePl.id,
+				playlistId: selectedPl.id,
 				entries: plan.entries,
 				characterId: data.characterId,
 				ruleset: data.ruleset,
-				backupReason: `Peak ${hours}h 编排覆盖前自动备份`,
+				backupReason: `Peak ${hours}h 覆盖备份`,
 			});
 			const bCode = res.backupRec?.code || "";
 			if (bCode) { setLastBackupCode(bCode); setCopied(false); }
 			setNote({
 				ok: true,
-				text: `已覆盖当前歌单「${res.name}」（#${res.id} · ${res.count} 条 / ${plan.totalRuns || res.count} 局，原单已自动备份）。若正以 By Playlist 模式挂机，约 2 秒后点击游戏底部播放条弹出的官方 ↻ 图标即可热刷新整条队列（无需重启）！`,
-			});
-			onNotifyAction?.({
-				title: `已覆盖当前歌单「${res.name}」· 2秒热刷新队列`,
-				body: `已原位写入 ${res.count} 条排布（共 ${plan.totalRuns || res.count} 局，含倍速 / Mods / 重复次数并落盘），原歌单已存入历史备份箱。若当前正以 By Playlist 模式挂机，约 2 秒后点击游戏底部播放条自动出现的官方 ↻ (Playlist changed: refresh the queue) 按钮即可一键热替换整条实时队列，无需重启、无需手动 Add to Queue！`,
-				backupCode: bCode,
+				text: isTargetLive
+					? `已热覆盖当前「${res.name}」(${res.count}条)· 约 2 秒后点底部播放条 ↻ 即刻生效`
+					: `已覆盖选定歌单「${res.name}」(${res.count}条)· 切换至该歌单或重启后生效`,
 			});
 			onPlaylistsChanged?.();
 		} catch (e) {
@@ -8453,372 +8532,363 @@ function PlannerTab({ data, refreshCfg, focusSkillReq, onClearFocusSkill, onPlay
 		}
 	};
 
-	const doCopyPlanCode = async () => {
+	const doSaveNew = async () => {
 		if (!plan.entries.length) return;
-		const code = encodePlaylistCode({
-			name: (plName || "").trim() || `[SkillPilot] ${hours}h Peak`,
-			ruleset: data.ruleset,
-			entries: plan.entries,
-		});
-		setLastBackupCode(code);
-		const ok = await copyText(code);
-		setCopied(ok);
-		setNote({
-			ok: true,
-			text: ok
-				? `已复制当前 ${hours}h 编排的 SPPL1 分享码（${plan.entries.length} 条 / ${plan.totalRuns || plan.entries.length} 局）。`
-				: "已生成分享码，请点击右侧按钮复制。",
-		});
+		setSaving(true);
+		setNote(null);
+		try {
+			const res = await saveNativePlaylist({
+				name: plName, entries: plan.entries, characterId: data.characterId, ruleset: data.ruleset, overwrite: false,
+			});
+			setNote({ ok: true, text: `已新建「${res.name}」· 重启游戏后在 By Playlist 加载` });
+			onNotifyAction?.({ title: `已新建「${res.name}」`, body: `共 ${res.count} 条排布已落盘，重启游戏生效。`, backupCode: "" });
+			onPlaylistsChanged?.();
+		} catch (e) {
+			setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
+		} finally {
+			setSaving(false);
+		}
 	};
 
-	// Never truncate selected target skills (fixes LN & skills past index 5 disappearing from the top metric bar!)
-	const targetSet = new Set(targets);
-	const primaryGains = targets
-		.map((sk) => [sk, Number(plan.expectedBySkill?.[sk] || 0), true])
-		.filter(([, v]) => v > 0);
-	const helperGains = Object.entries(plan.expectedBySkill || {})
-		.filter(([sk, v]) => !targetSet.has(sk) && Number(v) > 0)
-		.sort((a, b) => Number(b[1]) - Number(a[1]))
-		.slice(0, 3)
-		.map(([sk, v]) => [sk, Number(v), false]);
-	const topSkillGains = [...primaryGains, ...helperGains];
-	const shownSkillGains = topSkillGains.slice(0, 4);
-	const foldedSkillGains = topSkillGains.slice(4);
-	const mechNotes = [];
-	if (rateBounds.restricted) {
-		mechNotes.push(`倍速门禁 ${rateBounds.minRate.toFixed(2)}x–${rateBounds.maxRate.toFixed(2)}x (P${rateBounds.prestige}+U${rateBounds.upgrades})${plan.rateLockedSkipped > 0 ? `，已避开 ${plan.rateLockedSkipped} 图` : ""}`);
-	}
-	if (targets.includes("focus")) {
-		mechNotes.push(`Focus 优选 >${fmtTime(plan.focusHoldSec || 110)} 长曲${plan.focusShortFiltered > 0 ? ` (剔除 ${plan.focusShortFiltered} 短图)` : ""}`);
-	}
-	if (targets.includes("accuracy")) {
-		mechNotes.push("Acc 锁定 Peak 腹地守护 99.5% 阈值 + HR×1.1");
-	}
-	if (plan.c24TrimmedMaps > 0) {
-		mechNotes.push(`已按近24h扣减 ${plan.c24TrimmedMaps} 图衰减配额`);
-	}
-	if (plan.paddedImmuneSec > 0) {
-		mechNotes.push(`已补齐免疫副产图 ${fmtTime(plan.paddedImmuneSec)}`);
-	}
+	const doCopyCode = async () => {
+		if (!plan.entries.length) return;
+		const codeStr = encodePlaylistCode({ name: (plName || "").trim() || `[SkillPilot] ${hours}h Peak`, ruleset: data.ruleset, entries: plan.entries });
+		setLastBackupCode(codeStr);
+		const ok = await copyText(codeStr);
+		setCopied(ok);
+		setNote({ ok: true, text: ok ? "已复制 SPPL1 分享码" : "已生成分享码" });
+	};
+
+	const wavePts = React.useMemo(() => {
+		if (viewSrc === "plan") {
+			if (!plan.entries.length) return [];
+			return [{ bar: plan.startBar ?? 0.5 }, ...plan.entries.map((e) => ({ bar: clamp(e.simBar ?? 0.5, 0.02, 0.98) }))];
+		}
+		const tr = evalRes.thermalTrace;
+		if (tr?.bars?.length) return tr.bars.map((b) => ({ bar: clamp(b, 0.02, 0.98) }));
+		return [{ bar: tr?.startBar ?? 0.5 }, { bar: tr?.endBar ?? 0.5 }];
+	}, [viewSrc, plan, evalRes]);
+
+	const knownCnt = evalRes.counts.pass + evalRes.counts.risk + evalRes.counts.fluke + evalRes.counts.fail;
+	const passPct = knownCnt ? Math.round((evalRes.counts.pass / knownCnt) * 100) : 100;
+	const totalPrimaryXp = targets.reduce((s, sk) => s + Number(plan.expectedBySkill?.[sk] || 0), 0);
+	const inspectedRow = selIdx != null ? (evalRes.rows[selIdx] || null) : null;
+	const inspectedPlanEntry = selIdx != null && viewSrc === "plan" ? (plan.entries[selIdx] || null) : null;
+
+	const renderWaveSvg = () => {
+		const W = 680, H = 54;
+		const yOf = (b) => Math.round((1 - clamp(b, 0, 1)) * (H - 8) + 4);
+		const y60 = yOf(0.60), y40 = yOf(0.40);
+		if (wavePts.length < 2) {
+			return h("svg", { viewBox: `0 0 ${W} ${H}`, className: "c7-wave-svg", preserveAspectRatio: "none" },
+				h("rect", { x: 0, y: y60, width: W, height: Math.max(4, y40 - y60), fill: "rgba(245, 165, 36, 0.11)" }),
+			);
+		}
+		const dPath = wavePts.map((p, idx) => {
+			const x = ((idx / (wavePts.length - 1)) * W).toFixed(1);
+			const y = yOf(p.bar).toFixed(1);
+			return `${idx === 0 ? "M" : "L"}${x},${y}`;
+		}).join(" ");
+		const endPt = wavePts[wavePts.length - 1];
+		return h(
+			"svg",
+			{ viewBox: `0 0 ${W} ${H}`, className: "c7-wave-svg", preserveAspectRatio: "none" },
+			h("rect", { x: 0, y: y60, width: W, height: Math.max(4, y40 - y60), fill: "rgba(245, 165, 36, 0.12)" }),
+			h("line", { x1: 0, y1: y60, x2: W, y2: y60, stroke: "rgba(245, 165, 36, 0.34)", strokeDasharray: "3 3", strokeWidth: 1 }),
+			h("line", { x1: 0, y1: y40, x2: W, y2: y40, stroke: "rgba(56, 232, 214, 0.28)", strokeDasharray: "3 3", strokeWidth: 1 }),
+			h("path", { d: dPath, fill: "none", stroke: "#38e8d6", strokeWidth: 2, strokeLinejoin: "round", strokeLinecap: "round" }),
+			h("circle", { cx: 3, cy: yOf(wavePts[0].bar), r: 3, fill: "#f5a524" }),
+			h("circle", { cx: W - 3, cy: yOf(endPt.bar), r: 3, fill: "#38e8d6" }),
+		);
+	};
+
+	const streamRows = viewSrc === "plan"
+		? plan.entries.map((e, i) => ({
+				idx: i, bid: e.bid, title: e.title, version: e.version, skill: e.skill,
+				rate: e.rate, mods: e.mods, repeat: e.repeat, expXp: e.expXp, simBar: e.simBar, decay: e.decay,
+				ev: evalRes.rows[i] || null,
+		  }))
+		: evalRes.rows.map((r, i) => ({
+				idx: i, bid: r.bid, title: r.title, version: r.version, skill: r.effSr > 0 ? `★${r.effSr.toFixed(2)}` : `#${r.idx}`,
+				rate: r.rate, mods: r.mods, repeat: r.repeat, expXp: 0, simBar: null, decay: null,
+				ev: r,
+		  }));
 
 	return h(
 		"div",
-		{ style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" } },
-		deckOpen &&
-			h(
-				"div",
-				{ className: "deck-grid" },
-				h(
-					"div",
-					{ className: "deck-pane" },
-					h(
-						"div",
-						{ className: "pane-head" },
-						h(
-							"span",
-							{ className: "pane-title" },
-							`目标技能 (${targets.length}/${data.skills.length})`,
-							h(
-								"span",
-								{ className: "legend-row" },
-								h("span", { className: "legend-item" }, h("span", { className: "sdot sdot-imm" }), "免疫衰减"),
-								h("span", { className: "legend-item" }, h("span", { className: "sdot sdot-mb" }), "吃 Mindblock"),
-							),
-						),
-						h(
-							"div",
-							{ className: "ctrl-row" },
-							h(
-								"button",
-								{
-									className: "btn btn-xs",
-									onClick: () => applyPreset("weak7k"),
-									title: `按官方 Et 收益斜率与实时短板自动勾选高回报技能：${dynamicWeakSkills.map((s) => SKILL_SHORT[s]?.[0] || s).join(" + ")}`,
-								},
-								"智能短板",
-							),
-							h("button", { className: "btn btn-xs", onClick: () => applyPreset("svmem") }, "SV+Mem"),
-							h("button", { className: "btn btn-xs", onClick: () => applyPreset("accfoc") }, "Acc+Focus"),
-							h("button", { className: "btn btn-xs", onClick: () => applyPreset("immune") }, "仅免疫"),
-							h("button", { className: "btn btn-xs", onClick: () => applyPreset("all") }, "全选"),
-							h("button", { className: "btn btn-xs", onClick: () => applyPreset("clear") }, "清空"),
-						),
-					),
-					h(
-						"div",
-						{ className: "skill-grid" },
-						data.skills.map((sk) => {
-							const isImm = data.immuneSet.has(sk);
-							const validCnt = (data.rankings[sk] || []).filter((it) => it.plays >= 1 && !it.outdated && it.medXp > 0 && spIsRateUnlocked(it.rate, rateBounds)).length;
-							const [en, zh] = SKILL_SHORT[sk] || [sk, ""];
-							const skObj = data.skillDetails?.[sk];
-							const etTip = skObj && (skObj.level > 0 || skObj.prestige > 0) ? ` · ${spEtTierInfo(spEffectiveLevelOf(skObj)).shortLabel}` : "";
-							return h(
-								"button",
-								{
-									key: sk,
-									className: `skill-chip ${targets.includes(sk) ? "on" : ""}`,
-									onClick: () => toggleTarget(sk),
-									title: `${SKILL_LABELS[sk] || sk}${etTip} · ${isImm ? "免疫 Mindblock" : "受 Mindblock 衰减影响"} · 可用实测图 ${validCnt} 首`,
-								},
-								h("span", { className: "skill-chip-main" }, h("span", { className: "skill-en" }, en), h("span", { className: "skill-zh" }, zh)),
-								h("span", { className: "skill-meta" }, h("span", { className: "skill-cnt" }, validCnt), h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}` })),
-							);
-						}),
-					),
-				),
-				h(
-					"div",
-					{ className: "deck-pane" },
-					h(
-						"div",
-						{ className: "pane-head" },
-						h("span", { className: "pane-title" }, "排程约束与冷启动写入"),
-						h(
-							"div",
-							{ className: "ctrl-row" },
-							h(
-								"button",
-								{ className: `btn btn-xs ${keepPeak ? "btn-active" : ""}`, onClick: () => setKeepPeak((v) => !v), title: "对称闭环控温：自动穿插升温与降温谱面，将热身锁定在 40%~60% 中心腹地，防冷手亦防 Pushing" },
-								keepPeak ? "Peak 恒温: 开" : "Peak 恒温: 关",
-							),
-							h(
-								"span",
-								{
-									className: `pill ${rateBounds.restricted ? "pill-risk" : "pill-pass"}`,
-									title: rateBounds.known
-										? `基于官方 Speed 解锁公式 (P${rateBounds.prestige} + U${rateBounds.upgrades} = ${rateBounds.steps} 档 × ±0.05x)，自动拦截未解锁倍速`
-										: "当前未同步 Speed 升级数，默认按全范围 0.50x–1.50x 排程",
-								},
-								`倍速 ${rateBounds.minRate.toFixed(2)}x–${rateBounds.maxRate.toFixed(2)}x`,
-							),
-						),
-					),
-					h(
-						"div",
-						{ className: "ctrl-row" },
-						h(
-							"div",
-							{ className: "seg", title: "目标挂机总时长" },
-							[4, 8, 12, 24].map((hr) =>
-								h(
-									"button",
-									{
-										key: hr,
-										className: hours === hr ? "on" : "",
-										onClick: () => {
-											setHours(hr);
-											setPlName((prev) => /^\[SkillPilot\]\s*\d+h\s+Peak\s+Optimal$/i.test((prev || "").trim()) ? `[SkillPilot] ${hr}h Peak Optimal` : prev);
-										},
-									},
-									`${hr}h`,
-								),
-							),
-						),
-						h(
-							"button",
-							{
-								className: `btn btn-xs ${showAdvCaps ? "btn-active" : ""}`,
-								onClick: () => setShowAdvCaps((v) => !v),
-								title: "展开或收起轮换图数与单曲防衰减次数上限微调",
-							},
-							`限额: ≥${minMaps}图 · 衰≤${maxNonImm} · 免≤${maxImm} ${showAdvCaps ? "▴" : "▾"}`,
-						),
-					),
-					showAdvCaps &&
-						h(
-							"div",
-							{ className: "adv-caps-row" },
-							h(
-								"div",
-								{ className: "seg", title: "最少轮换谱面数量" },
-								[6, 10, 16].map((cnt) =>
-									h("button", { key: cnt, className: minMaps === cnt ? "on" : "", onClick: () => setMinMaps(cnt) }, `≥${cnt}图`),
-								),
-							),
-							h(
-								"div",
-								{ className: "seg", title: "受衰减技能单图 24h 配额上限（自动扣减今日已刷次数）" },
-								[3, 6, 8].map((cap) =>
-									h("button", { key: cap, className: maxNonImm === cap ? "on" : "", onClick: () => setMaxNonImm(cap) }, `衰减≤${cap}`),
-								),
-							),
-							h(
-								"div",
-								{ className: "seg", title: "免疫技能单图次数上限" },
-								[5, 10, 15, 20].map((cap) =>
-									h("button", { key: cap, className: maxImm === cap ? "on" : "", onClick: () => setMaxImm(cap) }, `免疫≤${cap}`),
-								),
-							),
-						),
-					h(
-						"div",
-						{ className: "ctrl-row" },
-						h("input", {
-							type: "text",
-							value: plName,
-							onMouseDown: grabFocus,
-							onChange: (e) => setPlName(e.target.value),
-							placeholder: "新歌单名称（自动防重名）",
-							style: { flex: 1, minWidth: "145px" },
-						}),
-						h("button", { className: "btn btn-green", disabled: saving || !plan.entries.length, onClick: doSave, title: "写入不重名新歌单并持久化落盘，重启一次游戏后在 By Playlist 加载" }, saving ? "写入中..." : "新建歌单"),
-						h(
-							"button",
-							{
-								className: "btn btn-primary",
-								disabled: saving || !plan.entries.length || !activePl,
-								onClick: doOverwriteActive,
-								title: activePl ? `原位覆盖当前歌单「${activePl.name}」(#${activePl.id})，自动备份原单；By Playlist 挂机中 2 秒后点底部播放条 ↻ 即可热刷新队列` : "当前未检测到可覆盖的本地已保存歌单",
-							},
-							saving ? "写入中..." : (data?.activePlaylistSource === "live-queue" ? "🟢 热覆盖" : "热覆盖"),
-						),
-						h("button", { className: "btn", disabled: saving || !plan.entries.length, onClick: doCopyPlanCode, title: "复制当前编排的 SPPL1 Base64 分享码" }, "分享码"),
-					),
-				),
-			),
+		{ className: "c7-split" },
 		h(
 			"div",
-			{ className: "metric-bar" },
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "预计时长"), h("span", { className: "metric-v v-mint" }, fmtTime(plan.totalSec))),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "排程规模"), h("span", { className: "metric-v" }, `${plan.entries.length}条 / ${plan.totalRuns || plan.entries.length}局 / ${plan.mapCount}图`)),
+			{ className: "c7-main" },
 			h(
 				"div",
-				{
-					className: "metric-item",
-					title: `基于官方 strained-minutes 模型（Peak 区间 ${plan.peakRange?.[0] ?? 15}m~${plan.peakRange?.[1] ?? 180}m，当前模拟范围 ${Math.round((plan.minBar ?? 0.5) * 100)}% ~ ${Math.round((plan.maxBar ?? 0.5) * 100)}%，冷手局数 ${plan.coldRuns || 0}）`,
-				},
-				h("span", { className: "metric-k" }, "Peak 保持率"),
-				h("span", { className: `metric-v ${(plan.coldRuns || 0) > 0 || (plan.hotRuns || 0) > 0 ? "v-rose" : "v-gold"}` }, `${Math.round(plan.peakRatio * 100)}%`),
+				{ className: "c7-wave-box" },
+				h(
+					"div",
+					{ className: "ctrl-row" },
+					h(
+						"div",
+						{ className: "seg" },
+						h("button", { className: viewSrc === "plan" ? "on" : "", onClick: () => { setViewSrc("plan"); setSelIdx(null); } }, "智能编排"),
+						h("button", { className: viewSrc === "check" ? "on" : "", onClick: () => { setViewSrc("check"); setSelIdx(null); } }, `队列体检 (${savedAndLiveList.length})`),
+					),
+					viewSrc === "check" &&
+						h(
+							"select",
+							{
+								value: String(targetPlaylistForEval?.id || ""),
+								onMouseDown: grabFocus,
+								onChange: (e) => { setCheckPlId(e.target.value); setSelIdx(null); },
+							},
+							savedAndLiveList.map((p) => h("option", { key: String(p.id), value: String(p.id) }, `${p.name} (${p.entries.length})`)),
+						),
+					h("span", { className: "spacer" }),
+					h(
+						"div",
+						{ className: "c7-hero-kpis" },
+						viewSrc === "plan" && h("div", { className: "c7-hkpi" }, h("span", { className: "c7-hkpi-v ice" }, fmtTime(plan.totalSec)), h("span", { className: "c7-hkpi-k" }, `${plan.entries.length}曲/${plan.totalRuns || 0}局`)),
+						viewSrc === "plan" && h("div", { className: "c7-hkpi" }, h("span", { className: `c7-hkpi-v ${(plan.coldRuns || 0) + (plan.hotRuns || 0) > 0 ? "danger" : "gold"}` }, `${Math.round(plan.peakRatio * 100)}%`), h("span", { className: "c7-hkpi-k" }, "Peak恒温")),
+						viewSrc === "plan" && totalPrimaryXp > 0 && h("div", { className: "c7-hkpi" }, h("span", { className: "c7-hkpi-v gold" }, `+${fmtXP(totalPrimaryXp)}`), h("span", { className: "c7-hkpi-k" }, "主攻XP")),
+						h("div", { className: "c7-hkpi" }, h("span", { className: `c7-hkpi-v ${passPct >= 90 ? "mint" : passPct >= 70 ? "gold" : "danger"}` }, `${passPct}%`), h("span", { className: "c7-hkpi-k" }, "整单稳过")),
+					),
+				),
+				renderWaveSvg(),
 			),
+			note &&
+				h(
+					"div",
+					{ className: `notice-strip ${note.ok ? "" : "err"}` },
+					h("span", { className: note.ok ? "status-ok" : "status-err" }, note.text),
+					h("span", { className: "spacer" }),
+					lastBackupCode && h("button", { className: "btn btn-xs", onClick: async () => { await copyText(lastBackupCode); setCopied(true); } }, copied ? "已复制" : "备份码"),
+				),
 			h(
 				"div",
-				{
-					className: "metric-item",
-					title: `模拟热身条范围：起 ${Math.round((plan.startBar ?? 0.5) * 100)}% → 终 ${Math.round((plan.endBar ?? 0.5) * 100)}%（最低 ${Math.round((plan.minBar ?? 0.5) * 100)}% / 最高 ${Math.round((plan.maxBar ?? 0.5) * 100)}%，冷手 ${plan.coldRuns || 0} 局 / Pushing+ ${plan.hotRuns || 0} 局）`,
-				},
-				h("span", { className: "metric-k" }, "热身波动"),
-				h("span", { className: `metric-v ${(plan.minBar ?? 0.5) < 0.40 || (plan.maxBar ?? 0.5) > 0.60 ? "v-rose" : "v-mint"}` }, `${Math.round((plan.minBar ?? 0.5) * 100)}%–${Math.round((plan.maxBar ?? 0.5) * 100)}%`),
-			),
-			shownSkillGains.map(([sk, v, isPrimary]) => {
-				const skMult = data?.xpMultState?.bySkill?.[sk]?.curMult;
-				return h(
-					"div",
-					{ key: sk, className: "metric-item", title: `${SKILL_LABELS[sk] || sk}${isPrimary ? "（已选主攻/联动收益）" : "（热身/降温辅助顺带收益）"}${skMult ? ` · 当前实时倍率 ${skMult.toFixed(2)}x` : ""}` },
-					h("span", { className: "metric-k" }, SKILL_SHORT[sk]?.[0] || sk),
-					h("span", { className: `metric-v ${isPrimary ? "v-gold" : ""}` }, `+${fmtXP(v)}`),
-				);
-			}),
-			foldedSkillGains.length > 0 &&
-				h(
-					"div",
-					{
-						className: "metric-item",
-						title: foldedSkillGains.map(([sk, v]) => `${SKILL_LABELS[sk] || sk}: +${fmtXP(v)}`).join(" · "),
-					},
-					h("span", { className: "metric-k" }, `其余+${foldedSkillGains.length}项`),
-					h("span", { className: "metric-v" }, `+${fmtXP(foldedSkillGains.reduce((s, [, v]) => s + v, 0))}`),
-				),
-			h("span", { className: "spacer" }),
-			mechNotes.length > 0 &&
-				h(
-					"span",
-					{ className: "hint-chip", style: { marginRight: "8px" }, title: mechNotes.join("\n") },
-					rateBounds.restricted ? `门禁 ${rateBounds.minRate.toFixed(2)}–${rateBounds.maxRate.toFixed(2)}x` : `防衰减保护 (${mechNotes.length})`,
-					" ⓘ",
-				),
-			h(
-				"button",
-				{ className: "btn btn-xs", onClick: () => setDeckOpen((v) => !v) },
-				deckOpen ? "收起参数" : "展开参数",
+				{ className: "table-wrap" },
+				!streamRows.length
+					? h("div", { className: "empty" }, h("div", { className: "empty-title" }, viewSrc === "plan" ? "在右侧点选目标技能" : "暂无可检测队列"), h("div", { className: "empty-desc" }, viewSrc === "plan" ? "选择至少 1 项已实测过的 7K 技能即可生成 40%–60% 恒温歌单。" : "请先在游戏内开启队列或保存歌单。"))
+					: h(
+							"table",
+							null,
+							h(
+								"thead",
+								null,
+								h(
+									"tr",
+									null,
+									h("th", { className: "ctr" }, "#"),
+									h("th", null, "谱面"),
+									h("th", { className: "ctr" }, "配置"),
+									h("th", { className: "num" }, viewSrc === "plan" ? "收益 / 温度" : "预计准度"),
+									h("th", { className: "num" }, "稳过率"),
+								),
+							),
+							h(
+								"tbody",
+								null,
+								streamRows.map((r) => {
+									const pPct = r.ev?.passRatePct;
+									const pColor = pPct == null ? "var(--fg-3)" : pPct >= 88 ? "var(--mint)" : pPct >= 65 ? "var(--gold)" : "var(--danger)";
+									return h(
+										"tr",
+										{
+											key: `${r.idx}-${r.bid}-${r.rate}`,
+											className: selIdx === r.idx ? "row-sel" : (r.ev?.isLive ? "row-live" : undefined),
+											style: { cursor: "pointer" },
+											onClick: () => setSelIdx((prev) => (prev === r.idx ? null : r.idx)),
+										},
+										h("td", { className: "ctr rank" }, r.idx + 1),
+										h(
+											"td",
+											null,
+											h("div", { className: "map-name", title: r.title }, r.title),
+											h("div", { className: "map-ver" }, `${r.version || `ID:${r.bid}`} · ${r.skill}`),
+										),
+										h("td", { className: "ctr" }, h("span", { className: "pill" }, `${r.rate.toFixed(2)}x ${r.mods || "NM"}${r.repeat > 1 ? ` ×${r.repeat}` : ""}`)),
+										viewSrc === "plan"
+											? h(
+													"td",
+													{ className: "num" },
+													h("div", { className: "xp-main" }, r.expXp > 0 ? `+${fmtXP(r.expXp)}` : "控温"),
+													h("div", { className: "xp-sub" }, `${Math.round((r.simBar ?? 0.5) * 100)}% · 留${Math.round((r.decay ?? 1) * 100)}%`),
+											  )
+											: h(
+													"td",
+													{ className: "num" },
+													h("div", { className: "xp-main" }, r.ev?.predAcc != null ? `${r.ev.predAcc.toFixed(1)}%` : "-"),
+													h("div", { className: "xp-sub" }, r.ev?.verdict || "-"),
+											  ),
+										h(
+											"td",
+											{ className: "num" },
+											h("div", { style: { color: pColor, fontWeight: 800 } }, pPct != null ? `${pPct}%` : "-"),
+											pPct != null && h("div", { className: "mini-meter" }, h("div", { className: "mini-fill", style: { width: `${clamp(pPct, 5, 100)}%`, background: pColor } })),
+										),
+									);
+								}),
+							),
+						),
 			),
 		),
-		note &&
+		h(
+			"aside",
+			{ className: "c7-side" },
 			h(
 				"div",
-				{ className: `notice-strip ${note.ok ? "" : "err"}` },
-				h("span", { className: note.ok ? "status-ok" : "status-err" }, note.text),
-				h("span", { className: "spacer" }),
-				note.ok && onJumpTab && h("button", { className: "btn btn-xs", onClick: () => onJumpTab("passcheck") }, "体检该歌单"),
-				note.ok && onJumpTab && h("button", { className: "btn btn-xs", onClick: () => onJumpTab("share") }, "前往歌单库"),
-				lastBackupCode &&
+				{ className: "c7-pod" },
+				h(
+					"div",
+					{ className: "c7-pod-head" },
+					h("span", { className: "c7-pod-title" }, h("span", { className: "brand-pip" }), `7K 目标 (${targets.length})`),
 					h(
-						"button",
-						{
-							className: "btn btn-xs btn-primary",
-							onClick: async () => {
-								await copyText(lastBackupCode);
-								setCopied(true);
+						"div",
+						{ style: { display: "flex", gap: "4px" } },
+						h("button", { className: "btn btn-xs", onClick: () => setTargets(dynamicWeakSkills) }, "短板"),
+						h("button", { className: "btn btn-xs", onClick: () => setTargets(["accuracy", "focus"].filter((s) => data.skills.includes(s))) }, "准+专"),
+						h("button", { className: "btn btn-xs", onClick: () => setTargets(data.skills.filter((s) => data.immuneSet.has(s))) }, "免疫"),
+						h("button", { className: "btn btn-xs", onClick: () => setTargets(targets.length === data.skills.length ? [] : [...data.skills]) }, targets.length === data.skills.length ? "清" : "全"),
+					),
+				),
+				h(
+					"div",
+					{ className: "c7-key-grid" },
+					data.skills.map((sk) => {
+						const isOn = targets.includes(sk);
+						const isImm = data.immuneSet.has(sk);
+						const [en, zh] = SKILL_SHORT[sk] || [sk, ""];
+						const gain = Number(plan.expectedBySkill?.[sk] || 0);
+						return h(
+							"button",
+							{
+								key: sk,
+								className: `c7-key ${isOn ? "on" : ""}`,
+								onClick: () => {
+									setViewSrc("plan");
+									setTargets((prev) => (prev.includes(sk) ? prev.filter((x) => x !== sk) : [...prev, sk]));
+								},
 							},
+							h("span", { className: "c7-key-name" }, en, h("span", { className: "c7-key-sub" }, zh)),
+							h("span", { className: "c7-key-val" }, gain > 0 ? `+${fmtXP(gain)}` : "", h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}` })),
+						);
+					}),
+				),
+			),
+			h(
+				"div",
+				{ className: "c7-pod" },
+				h(
+					"div",
+					{ className: "c7-pod-head" },
+					h("span", { className: "c7-pod-title" }, "时长与投放"),
+					rateBounds.restricted && h("span", { className: "pill pill-risk" }, `${rateBounds.minRate.toFixed(2)}–${rateBounds.maxRate.toFixed(2)}x`),
+				),
+				h(
+					"div",
+					{ className: "ctrl-row" },
+					h(
+						"div",
+						{ className: "seg", style: { flex: 1, display: "grid", gridTemplateColumns: "repeat(4, 1fr)" } },
+						[4, 8, 12, 24].map((hr) =>
+							h("button", {
+								key: hr,
+								style: { justifyContent: "center" },
+								className: hours === hr ? "on" : "",
+								onClick: () => { setViewSrc("plan"); setHours(hr); setPlName(`[SkillPilot] ${hr}h Peak Optimal`); },
+							}, `${hr}h`),
+						),
+					),
+					h("button", { className: `btn btn-xs ${keepPeak ? "btn-active" : ""}`, onClick: () => setKeepPeak((v) => !v) }, keepPeak ? "恒温" : "自由"),
+				),
+				!livePl && (data?.nativePlaylists || []).length > 0 &&
+					h(
+						"select",
+						{
+							value: targetPlId,
+							onChange: (e) => setTargetPlId(e.target.value),
+							style: { width: "100%", fontSize: "11.5px", padding: "5px 8px" },
+							title: "当前未在 By Playlist 挂机：默认新建不重名歌单，也可手动指定要覆盖的已有歌单",
 						},
-						copied ? "已复制分享码" : "复制分享码",
+						h("option", { value: "" }, "未在挂机歌单 · 默认新建不重名歌单"),
+						(data?.nativePlaylists || []).map((p) =>
+							h("option", { key: p.id, value: String(p.id) }, `手动覆盖：${p.name} (${p.entries.length}条)`),
+						),
+					),
+				h(
+					"button",
+					{
+						className: "btn btn-primary",
+						style: { width: "100%", justifyContent: "center", padding: "8px 12px", fontSize: "12.5px" },
+						disabled: saving || !plan.entries.length,
+						onClick: doOverwriteActive,
+						title: isTargetLive
+							? `原位热覆盖当前活跃歌单「${selectedPl.name}」(#${selectedPl.id})，自动备份原单；约 2 秒后点底部 ↻ 热刷新`
+							: selectedPl
+								? `原位覆盖选定歌单「${selectedPl.name}」(#${selectedPl.id})，自动备份原单（非当前挂机队列，需切换或重启生效）`
+								: "当前未检测到活跃 By Playlist 队列，点击将新建一个不重名歌单并落盘",
+					},
+					saving
+						? "写入中..."
+						: isTargetLive
+							? `🟢 热覆盖「${selectedPl.name.slice(0, 14)}」`
+							: selectedPl
+								? `覆盖选定「${selectedPl.name.slice(0, 14)}」`
+								: "＋ 新建歌单（无活跃队列）",
+				),
+				h(
+					"div",
+					{ className: "ctrl-row" },
+					h("button", { className: "btn btn-xs", style: { flex: 1, justifyContent: "center" }, disabled: saving || !plan.entries.length, onClick: doSaveNew }, "新建歌单"),
+					h("button", { className: "btn btn-xs", style: { flex: 1, justifyContent: "center" }, disabled: !plan.entries.length, onClick: doCopyCode }, "分享码"),
+					h("button", { className: `btn btn-xs ${showMore ? "btn-active" : ""}`, onClick: () => setShowMore((v) => !v) }, "配额 ▾"),
+				),
+				showMore &&
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: "6px", paddingTop: "6px", borderTop: "1px solid var(--line)" } },
+						h("input", { type: "text", value: plName, onMouseDown: grabFocus, onChange: (e) => setPlName(e.target.value), placeholder: "新歌单名称" }),
+						h(
+							"div",
+							{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+							h("span", { className: "xp-sub" }, "非免疫上限"),
+							h("div", { className: "seg" }, [3, 6, 8].map((c) => h("button", { key: c, className: maxNonImm === c ? "on" : "", onClick: () => setMaxNonImm(c) }, `≤${c}`))),
+						),
+						h(
+							"div",
+							{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+							h("span", { className: "xp-sub" }, "免疫曲上限"),
+							h("div", { className: "seg" }, [5, 10, 15, 20].map((c) => h("button", { key: c, className: maxImm === c ? "on" : "", onClick: () => setMaxImm(c) }, `≤${c}`))),
+						),
 					),
 			),
-		h(
-			"div",
-			{ className: "table-wrap" },
-			!plan.entries.length
+			inspectedRow
 				? h(
 						"div",
-						{ className: "empty" },
-						h("div", { className: "empty-title" }, "尚未生成排程曲目"),
-						h("div", { className: "empty-desc" }, "请在上方勾选至少 1 个已有实测过关记录的目标技能，系统会自动编排多曲轮换的恒温歌单。"),
-					)
+						{ className: "c7-pod" },
+						h(
+							"div",
+							{ className: "c7-pod-head" },
+							h("span", { className: "c7-pod-title" }, "单曲检视"),
+							h("button", { className: "btn btn-xs", onClick: () => setSelIdx(null) }, "收起"),
+						),
+						h("div", { className: "map-name", style: { maxWidth: "100%" } }, inspectedRow.title),
+						h("div", { className: "xp-sub" }, `${inspectedRow.version || `ID:${inspectedRow.bid}`} · ${inspectedRow.rate.toFixed(2)}x ${inspectedRow.mods || "NM"}`),
+						h(
+							"div",
+							{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+							h("span", { className: "pill pill-pass" }, `稳过 ${inspectedRow.passRatePct ?? "-"}%`),
+							inspectedRow.minHp != null && h("span", { className: "pill" }, `低血 ${inspectedRow.minHp}%`),
+							inspectedRow.predAcc != null && h("span", { className: "pill pill-xp" }, `准 ${inspectedRow.predAcc.toFixed(1)}%`),
+						),
+						inspectedRow.chartSummary && h("div", { className: "xp-sub", style: { lineHeight: 1.5 } }, inspectedRow.chartSummary),
+						inspectedRow.reason && h("div", { style: { fontSize: "11.5px", color: "var(--fg-2)", lineHeight: 1.45 } }, inspectedRow.reason),
+						inspectedPlanEntry && h("div", { className: "xp-sub" }, `热身位移 ${inspectedPlanEntry.deltaMin >= 0 ? "+" : ""}${(inspectedPlanEntry.deltaMin || 0).toFixed(1)}m · ${inspectedPlanEntry.heatTag}`),
+				  )
 				: h(
-						"table",
-						null,
-						h(
-							"thead",
-							null,
-							h(
-								"tr",
-								null,
-								h("th", { className: "ctr" }, "序"),
-								h("th", { className: "ctr" }, "主攻技能"),
-								h("th", null, "谱面 / 难度"),
-								h("th", { className: "ctr" }, "倍速 / Mods / 连刷"),
-								h("th", { className: "num" }, "片段时长"),
-								h("th", { className: "num" }, "预计收益"),
-								h("th", { className: "ctr" }, "热身演进"),
-								h("th", { className: "num" }, "收益留存"),
-							),
-						),
-						h(
-							"tbody",
-							null,
-							plan.entries.map((e, i) => {
-								const st = warmupStageOf(e.simBar);
-								return h(
-									"tr",
-									{ key: `${i}-${e.bid}-${e.rate}-${e.mods}` },
-									h("td", { className: "ctr rank" }, i + 1),
-									h("td", { className: "ctr" }, h("span", { className: "pill" }, e.skill)),
-									h(
-										"td",
-										null,
-										h("div", { className: "map-name", title: e.title }, e.title),
-										h("div", { className: "map-ver", title: e.version }, `${e.version || `ID:${e.bid}`} · 历史均准 ${e.avgAcc ? `${e.avgAcc.toFixed(1)}%` : "待测"}`),
-									),
-									h("td", { className: "ctr" }, h("span", { className: "pill" }, `${e.rate.toFixed(2)}x ${e.mods || "NM"}${e.repeat > 1 ? ` ×${e.repeat}` : ""}`)),
-									h("td", { className: "num" }, fmtTime(e.totalDur)),
-									h("td", { className: "num xp-main" }, e.expXp > 0 ? `+${fmtXP(e.expXp)}` : "恒温调节"),
-									h(
-										"td",
-										{ className: "ctr" },
-										h(
-											"span",
-											{
-												className: `wu-inline ${st.cls}`,
-												title: `本槽位热身变化 ${e.deltaMin >= 0 ? "+" : ""}${(e.deltaMin || 0).toFixed(1)}m → 累计 ${Math.round(e.simMin || 0)}m（Peak 范围 ${plan.peakRange?.[0] ?? 15}m~${plan.peakRange?.[1] ?? 180}m）`,
-											},
-											`${e.heatTag} ${e.deltaMin >= 0 ? "+" : ""}${(e.deltaMin || 0).toFixed(1)}m → ${Math.round(e.simBar * 100)}% ${st.label.split(" ")[0]}`,
-										),
-									),
-									h("td", { className: "num xp-sub" }, `${Math.round(e.decay * 100)}%`),
-								);
-							}),
-						),
-					),
+						"div",
+						{ className: "c7-pod" },
+						h("div", { className: "c7-pod-head" }, h("span", { className: "c7-pod-title" }, "物理检视")),
+						h("div", { className: "xp-sub", style: { lineHeight: 1.5 } }, "点击左侧任意谱面查看 .osu 峰值密度与血条归因。"),
+				  ),
 		),
 	);
 }
@@ -8872,11 +8942,7 @@ function NewMapsTab({ data, chartVersion, onPlaylistsChanged, onNotifyAction }) 
 	const safeLine = data?.passStats?.safeSr || 0;
 	const modeledCnt = list.filter((x) => x.physModeled).length;
 
-	const activePl = React.useMemo(() => {
-		const list = data?.nativePlaylists || [];
-		if (!list.length) return null;
-		return list.find((p) => p.id === data?.activePlaylistId) || list[0] || null;
-	}, [data?.nativePlaylists, data?.activePlaylistId]);
+	const activePl = React.useMemo(() => resolveLiveHotTarget(data), [data?.nativePlaylists, data?.activePlaylistId, data?.activePlaylistSource]);
 
 	const writeScoutPlaylist = async (overwriteActive = false) => {
 		const top = gemsRes.items.slice(0, 10);
@@ -9365,7 +9431,7 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 						h(
 							"div",
 							{ className: "svg-head" },
-							h("span", { className: "svg-title" }, h("span", { className: "brand-pip" }), "单局总 XP 波动柱状图（玫红=Pass · 暗红底线=Fail）"),
+							h("span", { className: "svg-title" }, h("span", { className: "brand-pip" }), "单局总 XP 波动柱状图（冰青=Pass · 暗红底线=Fail）"),
 							h(
 								"span",
 								{ className: "svg-readout" },
@@ -9385,8 +9451,8 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 										h(
 											"linearGradient",
 											{ id: "spBarGrad", x1: "0", y1: "0", x2: "0", y2: "1" },
-											h("stop", { offset: "0%", stopColor: "#ff66a3" }),
-											h("stop", { offset: "100%", stopColor: "#ff2e7a", stopOpacity: "0.78" }),
+											h("stop", { offset: "0%", stopColor: "#38e8d6" }),
+											h("stop", { offset: "100%", stopColor: "#169c90", stopOpacity: "0.78" }),
 										),
 									),
 									[0.25, 0.5, 0.75, 1].map((g) => {
@@ -9429,7 +9495,7 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 							h(
 								"div",
 								{ className: "svg-head" },
-								h("span", { className: "svg-title" }, h("span", { className: "brand-pip" }), `近 ${timelinePoints.length} 天实力演进双轨图（玫红柱=日总 XP · 翡翠折线=${usePpLine ? "总 PP" : "日均准度 %"}）`),
+								h("span", { className: "svg-title" }, h("span", { className: "brand-pip" }), `近 ${timelinePoints.length} 天实力演进双轨图（冰青柱=日总 XP · 翡翠折线=${usePpLine ? "总 PP" : "日均准度 %"}）`),
 								h(
 									"span",
 									{ className: "svg-readout" },
@@ -9462,7 +9528,7 @@ function OfflineHistoryTab({ history, data, refreshCfg, onUpdateRefreshCfg, onPr
 												width: barW.toFixed(1),
 												height: bh.toFixed(1),
 												rx: 2,
-												fill: isHot ? "rgba(255,64,137,0.72)" : "rgba(255,64,137,0.34)",
+												fill: isHot ? "rgba(56, 232, 214, 0.76)" : "rgba(56, 232, 214, 0.34)",
 												style: { cursor: "pointer" },
 												onMouseEnter: () => setHoverDayIdx((prev) => (prev === i ? prev : i)),
 											});
@@ -9872,9 +9938,9 @@ function GuideModal({ onClose }) {
 			h(
 				"div",
 				{ className: "guide-head" },
-				h("span", { className: "brand-pip" }),
-				h("strong", { style: { fontSize: "14px" } }, "SkillPilot 7K 战术控制台 · 快速上手"),
-				h("span", { className: "badge badge-new" }, "v2.14.0"),
+				h(Brand7Key, null),
+				h("strong", { style: { fontSize: "14px" } }, "SKILLPILOT · CHRONO-7 战术航电指南"),
+				h("span", { className: "badge badge-new" }, "v3.0.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -9884,44 +9950,19 @@ function GuideModal({ onClose }) {
 				h(
 					"div",
 					{ className: "guide-steps" },
-					h("b", null, "核心流程：冷启动写入歌单（100% 稳定加载倍速、Mods 与单曲重复次数）"),
-					h("div", null, "1. 在「Peak 智能编排」、「PP 冲榜推荐」或「歌单库与分享码」点击绿色写入按钮，插件会自动生成全局不重名歌单并强制落盘 IndexedDB。"),
-					h("div", null, "2. 看到落盘提示后，重启一次 oss!idle 游戏，启动时游戏会将新歌单完整载入内存队列。"),
-					h("div", null, "3. 进入选歌界面 → 左上角分组切至「By Playlist」→ 点击刚创建的歌单首曲即可开始挂机。"),
+					h("b", null, "2 秒热切换歌单（无需重启 · 无需手动加队列）"),
+					h("div", null, "1. 在「编排舱」点选右侧 7K 目标技能拨片，确认顶部 24h 热身波形处于 40%–60% 黄金带。"),
+					h("div", null, "2. 点击「🟢 热覆盖」，若游戏正处于 By Playlist 模式，约 2 秒后点底部播放条弹出的官方 ↻ 按钮即刻生效！"),
 				),
 				h(
 					"div",
 					{ className: "guide-grid" },
-					h(
-						"div",
-						{ className: "guide-item" },
-						h("b", null, "Peak 智能编排 · Speed 倍速门禁 & 防 Pushing 控温（7K 专属）"),
-						h("span", null, "专为 7K Mania 打造：严格同步官方 Speed 倍速解锁公式（转生数 + 升级数 × ±0.05x），自动拦截未解锁倍速；对称闭环控温锁定 40%–60% 中心腹地（防冷手亦防 Pushing）；已核实 7K 的 RT 仅为 Right Thumb 布局选项不抗 Mindblock，防衰减全程依靠 24h 配额扣减、多图轮换与免疫副产补齐。"),
-					),
-					h(
-						"div",
-						{ className: "guide-item" },
-						h("b", null, "技能与基因（转生顾问 & 基因环切树模拟器）"),
-						h("span", null, "对任意实时队列/已保存歌单逐局模拟热身稳态；内置「智能转生顾问」、Et 90/110 拐点标尺与「准度瓶颈诊断」；基因页新增只读「基因环切树模拟器」，零改动预演切点后的 1.0x/0.5x 辐射、XP/Overdrive 变动、Stamina 热身曲线与 Climaxx ROI。"),
-					),
-					h(
-						"div",
-						{ className: "guide-item" },
-						h("b", null, "常驻 HUD 悬浮窗进阶 & JSON 配置迁移"),
-						h("span", null, "支持 Judgements / Now Playing / Next Level 及可选第 4 张 Thermal Pace（热身与疲劳时钟预测）悬浮卡；拖拽自带屏幕边缘与卡片间磁性吸附，双击标题栏可一键折叠为单行迷你胶囊；设置页支持全局配置与备份箱一键导出/导入 JSON 迁移包。"),
-					),
-					h(
-						"div",
-						{ className: "guide-item" },
-						h("b", null, "未打曲库宝藏挖掘、SVG 演进图 & 挂机哨兵"),
-						h("span", null, "在「雷达与宝藏挖掘」直接从 64MB 本地 .osu 缓存淘未打高产粮图并一键生成 Top 10 摸底单；在「战报与演进趋势」查看本轮逐局 XP 柱图与 30 天双轨成长曲线；开启挂机哨兵后，热身逼近疲劳或连败 ≥3 局时自动轻提醒（4h 防打扰冷却）。"),
-					),
+					h("div", { className: "guide-item" }, h("b", null, "1 · 编排舱"), h("span", null, "集成恒温排程与内联 .osu 通关率体检；点击任意曲目即可在右侧检视峰值密度与最低血量。")),
+					h("div", { className: "guide-item" }, h("b", null, "2 · 成长舱"), h("span", null, "2×5 技能仪表卡直读升级/转生 ETA，配 10 节点环形「7K 基因星盘」与 115 基因实效图鉴。")),
+					h("div", { className: "guide-item" }, h("b", null, "3 · 冲榜舱"), h("span", null, "收纳 BP100/200 纯 NM 冲分推荐、单技实测效率 Top 10 与未打曲库宝藏雷达。")),
+					h("div", { className: "guide-item" }, h("b", null, "4 · 档案库 & 遥测条"), h("span", null, "收纳 SPPL1 分享码/备份箱、离线收益时间轴与单行磁吸微遥测条（单击展开三格明细）。")),
 				),
-				h(
-					"div",
-					{ className: "toast-actions" },
-					h("button", { className: "btn btn-primary", onClick: onClose }, "开始使用"),
-				),
+				h("div", { className: "toast-actions" }, h("button", { className: "btn btn-primary", onClick: onClose }, "进入控制台")),
 			),
 		),
 	);
@@ -10027,11 +10068,7 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 		}
 	};
 
-	const activePl = React.useMemo(() => {
-		const list = data?.nativePlaylists || [];
-		if (!list.length) return null;
-		return list.find((p) => p.id === data?.activePlaylistId) || list[0] || null;
-	}, [data?.nativePlaylists, data?.activePlaylistId]);
+	const activePl = React.useMemo(() => resolveLiveHotTarget(data), [data?.nativePlaylists, data?.activePlaylistId, data?.activePlaylistSource]);
 
 	const doSavePushPlaylist = async (overwriteActive = false) => {
 		const list = (viewMode === "acc_push" ? recs.accPush : recs.ppPush).slice(0, 15);
@@ -10133,7 +10170,7 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 									: `${rankInfo.onlinePp.toFixed(0)} pp`,
 						),
 					)
-				: h("span", { className: "meta-bar", title: `自校准 NM×${ppData.calib.kNM.toFixed(2)}（已剔除 HR）` }, `物理库 ${chartStats?.modeledLocal || 0}/${chartStats?.totalLocal || 0}`),
+				: h("span", { className: "meta-bar", title: `自校准 NM×${(ppData.calib?.kNM ?? 1).toFixed(2)} · 已剔除 HR 与 Loved/未上架谱 · 结合当前 Skill/Prestige/Genetics 建模` }, `物理库 ${chartStats?.modeledLocal || 0}/${chartStats?.totalLocal || 0} · 已滤Loved`),
 			h("span", { className: "spacer" }),
 			showDiagBanner &&
 				h(
@@ -10564,10 +10601,7 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 		}
 	};
 
-	const activePl = React.useMemo(() => {
-		if (!playlists.length) return null;
-		return playlists.find((p) => p.id === data?.activePlaylistId) || playlists[0] || null;
-	}, [playlists, data?.activePlaylistId]);
+	const activePl = React.useMemo(() => resolveLiveHotTarget(data), [data?.nativePlaylists, data?.activePlaylistId, data?.activePlaylistSource]);
 
 	const doImportOverwriteActive = async () => {
 		if (!parsedImport.ok || !activePl) return;
@@ -10858,10 +10892,47 @@ function ShareCodeTab({ data, onPlaylistsChanged, onNotifyAction }) {
 }
 
 // ─── Dedicated Skills, Prestige & Genes (Climaxx / Overdrive) Tab (Carbon v2.0.0 UI) ───
+
+const SP_7K_GENETICS_CATALOG = {"accuracy":[{"id":"talented","name":"Talented","zh":"天资","tag":"基础","desc":"提升 Accuracy 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"perfectPitch","name":"Perfect pitch","zh":"绝对音感","tag":"基础","desc":"强化 Accuracy 技能树核心收益","p":"","max":5,"base":true},{"id":"calibrated","name":"Calibrated","zh":"精准校准","tag":"准度","desc":"失误偏移按键减少 {v}%（收益递增收敛）","p":"","max":3,"per":30,"dim":1},{"id":"cleanStart","name":"Clean start","zh":"平稳开局","tag":"准度","desc":"开局前 {v} 个键保底不差于 Great","p":"calibrated","max":5,"per":5},{"id":"perfectStart","name":"Perfect start","zh":"完美开局","tag":"准度","desc":"开局前 {v} 个键保底不差于 Perfect","p":"cleanStart","max":5,"per":5},{"id":"marvelousStart","name":"Marvelous start","zh":"彩光开局","tag":"准度","desc":"开局前 {v} 个键必出 Marvelous","p":"perfectStart","max":5,"per":5},{"id":"learner","name":"Learner","zh":"熟能生巧","tag":"准度","desc":"同图每打 10 次 +1 级 Accuracy 有效级，最高 +{v} 级","p":"cleanStart","max":5,"per":1},{"id":"busyHands","name":"Busy hands","zh":"忙碌双手","tag":"准度","desc":"高密度按键场景下的准度惩罚降低 {v}%","p":"calibrated","max":5,"per":10},{"id":"outerFingers","name":"Outer fingers","zh":"外指强化","tag":"准度","desc":"外侧键位（无名指/小指）准度等效提升 +{v} 级","p":"","max":3,"per":1},{"id":"chordCohesion","name":"Chord cohesion","zh":"多押齐鸣","tag":"准度","desc":"{v}% 概率将同一拍多押视作整体统一判定","p":"outerFingers","max":5,"per":5}],"ln":[{"id":"tailChaser","name":"Tail chaser","zh":"追尾者","tag":"基础","desc":"提升 LN 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"holdout","name":"Holdout","zh":"持久按压","tag":"基础","desc":"强化 LN 技能树核心收益","p":"","max":5,"base":true},{"id":"lnSpecialist","name":"LN specialist","zh":"面条专家","tag":"挂机XP","desc":"LN 谱面额外提供 +{v}% LN 经验值","p":"tailChaser","max":5,"per":10},{"id":"lightTouch","name":"Light touch","zh":"轻触松手","tag":"LN","desc":"粗糙松手失误减少 {v}%（收益递增收敛）","p":"","max":3,"per":30,"dim":1},{"id":"shieldBreaker","name":"Short holds","zh":"短面克星","tag":"LN","desc":"短面条按过头概率降低 {v}%","p":"lightTouch","max":5,"per":15},{"id":"patience","name":"Patience","zh":"稳住尾判","tag":"LN","desc":"长面条过早松手概率降低 {v}%","p":"lightTouch","max":5,"per":15},{"id":"letGoTogether","name":"Let go together","zh":"同步松手","tag":"LN","desc":"多条面条同时尾判松手更稳，误差降 {v}%","p":"","max":5,"per":10},{"id":"cleanLift","name":"Clean lift","zh":"干脆抬指","tag":"LN","desc":"面条尾判抬指干扰相邻键的概率降低 {v}%","p":"letGoTogether","max":5,"per":10},{"id":"lnFlow","name":"LN flow","zh":"面条流畅","tag":"LN","desc":"面条段密度上限提升 +{v}% 后才开始掉尾判","p":"","max":5,"per":2},{"id":"holdOn","name":"Hold on","zh":"紧握不放","tag":"LN","desc":"高压段按住面条时不易断尾，稳定性 +{v}%","p":"lnFlow","max":5,"per":10}],"independence":[{"id":"ambidextrous","name":"Ambidextrous","zh":"左右互搏","tag":"基础","desc":"提升 Independence 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"twoMinds","name":"Two minds","zh":"一心二用","tag":"基础","desc":"强化 Independence 技能树核心收益","p":"","max":5,"base":true},{"id":"splitFocus","name":"Split focus","zh":"分心控键","tag":"交互","desc":"按住面条时点按单键难度降低 {v}%","p":"","max":5,"per":1},{"id":"handsApart","name":"Hands apart","zh":"双手独立","tag":"交互","desc":"一手按面条时另一手点按干扰降低 {v}%","p":"splitFocus","max":5,"per":10},{"id":"fullHands","name":"Full hands","zh":"满手操作","tag":"交互","desc":"同时按住 2 条及以上面条时点按难度降 {v}%","p":"splitFocus","max":5,"per":1.5},{"id":"looseFingers","name":"Loose fingers","zh":"灵活指节","tag":"交互","desc":"同手相邻手指同时操作阻力降低 {v}%","p":"","max":5,"per":4},{"id":"firmGrip","name":"Firm grip","zh":"稳固抓力","tag":"交互","desc":"高复合按压时手指不打滑，稳定性 +{v}%","p":"looseFingers","max":5,"per":10},{"id":"inversePress","name":"Inverse","zh":"反面精控","tag":"交互","desc":"反面/高密度空隙抬指再按精度提升 {v}%","p":"","max":5,"per":10},{"id":"composure","name":"Composure","zh":"临危不乱","tag":"防暴死","desc":"双手超载时打结（tangle）概率降低 {v}%","p":"","max":5,"per":10},{"id":"safeFumble","name":"Safe fumble","zh":"安全失误","tag":"防暴死","desc":"双手打结时 {v}% 更倾向早松面条而非直接 Miss","p":"composure","max":5,"per":10},{"id":"regroup","name":"Regroup","zh":"迅速重整","tag":"防暴死","desc":"打结失误后双手恢复镇定速度提升 {v}%","p":"composure","max":5,"per":10}],"speed":[{"id":"adrenaline","name":"Adrenaline","zh":"肾上腺素","tag":"基础","desc":"提升 Speed 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"rush","name":"Rush","zh":"疾风突进","tag":"基础","desc":"强化 Speed 技能树核心收益","p":"","max":5,"base":true},{"id":"quickFingers","name":"Manip","zh":"糊键救场","tag":"防暴死","desc":"超出当前手速上限时 Miss 减少 {v}%","p":"","max":5,"per":2},{"id":"cleanStreams","name":"Still sharp","zh":"疲而不乱","tag":"准度","desc":"手部疲劳时损失的准度减少 {v}%","p":"quickFingers","max":5,"per":2.5},{"id":"pacing","name":"Pacing","zh":"节奏分配","tag":"高速","desc":"超限高速段内手部变累的速度减慢 {v}%","p":"","max":5,"per":4},{"id":"secondHand","name":"Second hand","zh":"高速回气","tag":"高速","desc":"切流过程中仍保留 {v}% 休息恢复速率","p":"pacing","max":5,"per":1.5},{"id":"ceiling","name":"Ceiling","zh":"疲劳上限","tag":"高速","desc":"单局内手部最大疲劳上限降低 {v}%","p":"secondHand","max":5,"per":1},{"id":"topSpeed","name":"Top speed","zh":"极限手速","tag":"高速","desc":"双手绝对手速上限提高 +{v}%","p":"","max":5,"per":0.15},{"id":"comfortZone","name":"Comfort zone","zh":"舒适区扩展","tag":"高速","desc":"高出 {v}% 速度的切流仍视为舒适区","p":"topSpeed","max":5,"per":1},{"id":"rollingHands","name":"Rolling hands","zh":"滚键顺滑","tag":"高速","desc":"楼梯/滚键切换顺滑度提升 {v}%","p":"","max":5,"per":10},{"id":"chordPress","name":"Chord press","zh":"高速多押","tag":"高速","desc":"高速段内夹杂多押的失误惩罚降低 {v}%","p":"rollingHands","max":5,"per":10}],"stamina":[{"id":"marathoner","name":"Marathoner","zh":"马拉松","tag":"基础","desc":"提升 Stamina 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"longHaul","name":"Long haul","zh":"持久战","tag":"基础","desc":"强化 Stamina 技能树核心收益","p":"","max":5,"base":true},{"id":"slowBurn","name":"Slow burn","zh":"慢燃耐力","tag":"耐力","desc":"高密度段落耐力消耗减慢 {v}%","p":"","max":5,"per":5},{"id":"secondBreath","name":"Second breath","zh":"二次换气","tag":"耐力","desc":"从高耗能段落恢复耐力的速度提升 {v}%","p":"slowBurn","max":5,"per":7.5},{"id":"chordEndurance","name":"Chord endurance","zh":"多押续航","tag":"耐力","desc":"多押密集段的耐力损耗降低 {v}%","p":"slowBurn","max":5,"per":5},{"id":"deepLungs","name":"Deep lungs","zh":"深肺活量","tag":"耐力","desc":"单局内耐力续航时间延长 +{v} 秒","p":"","max":5,"per":60},{"id":"restStops","name":"Rest stops","zh":"间隙回蓝","tag":"耐力","desc":"曲中轻松段落的耐力恢复效果提升 {v}%","p":"deepLungs","max":5,"per":20},{"id":"lowGear","name":"Low gear","zh":"低档节能","tag":"耐力","desc":"中低密度段几乎不耗耐力，节能 +{v}%","p":"restStops","max":5,"per":15},{"id":"ironWrists","name":"Iron wrists","zh":"钢铁手腕","tag":"耐力","desc":"极限疲劳下仍保底留存更高发挥强度（+{v}%）","p":"lowGear","max":3,"per":30,"dim":1},{"id":"longSets","name":"Hardened","zh":"长程连打","tag":"热身控温","desc":"全局热身/疲劳累积速率降低 {v}%（抗 Pushing 神技）","p":"","max":5,"per":5},{"id":"wellRested","name":"Well rested","zh":"高效休息","tag":"热身控温","desc":"超过 Peak 后局间休息降温速度加快 +{v}%","p":"longSets","max":5,"per":10},{"id":"quickWarmup","name":"Quick warm-up","zh":"快速热身","tag":"热身控温","desc":"开局进入 Peak 状态所需热身时间缩短 {v}%","p":"longSets","max":5,"per":10},{"id":"stayWarm","name":"Stay warm","zh":"保温恒态","tag":"热身控温","desc":"Peak 舒适区间持续时长延长 +{v} 分钟","p":"quickWarmup","max":5,"per":10}],"jacks":[{"id":"hammer","name":"Hammer","zh":"重锤","tag":"基础","desc":"提升 Jacks 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"anvil","name":"Anvil","zh":"铁砧","tag":"基础","desc":"强化 Jacks 技能树核心收益","p":"","max":5,"base":true},{"id":"anchor","name":"Anchor","zh":"锚点稳定","tag":"纵连","desc":"高速纵连中落后掉拍的概率降低 {v}%","p":"","max":5,"per":5},{"id":"bounce","name":"Bounce","zh":"弹性追拍","tag":"纵连","desc":"纵连落后时追回节奏的概率提升 +{v}%","p":"anchor","max":5,"per":15},{"id":"freshFingers","name":"Fresh fingers","zh":"清新指力","tag":"纵连","desc":"连续纵连引发的手指局部疲劳降低 {v}%","p":"","max":5,"per":3},{"id":"shortRest","name":"Short rest","zh":"瞬息回力","tag":"纵连","desc":"两段纵连之间的短暂空隙回力加速 +{v}%","p":"freshFingers","max":5,"per":1.2},{"id":"jackCeiling","name":"Jack ceiling","zh":"纵连上限","tag":"纵连","desc":"单指高速纵连极限频率提升 +{v}%","p":"","max":5,"per":0.25},{"id":"easyJacks","name":"Easy jacks","zh":"轻快纵连","tag":"纵连","desc":"中低速纵连的准度与稳定性提升 +{v}%","p":"jackCeiling","max":5,"per":1.2},{"id":"chordjack","name":"Chordjack","zh":"叠键重锤","tag":"纵连","desc":"多押叠键（Chordjack）失误率降低 {v}%","p":"","max":5,"per":5},{"id":"pump","name":"Pump","zh":"持续轰击","tag":"纵连","desc":"长段叠键耐力与节奏维持能力 +{v}%","p":"chordjack","max":5,"per":1},{"id":"trainedFingers","name":"Trained fingers","zh":"均指特训","tag":"纵连","desc":"弱势手指纵连上限补强 +{v}%","p":"","max":5,"per":2},{"id":"strongMiddle","name":"Strong middle","zh":"铁拇指","tag":"纵连","desc":"7K 中间键（4轨）纵连不再成为短板","p":"trainedFingers","max":1}],"technical":[{"id":"sightReader","name":"Sight reader","zh":"初见读谱","tag":"基础","desc":"提升 Technical 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"secondGlance","name":"Second glance","zh":"二次审视","tag":"基础","desc":"强化 Technical 技能树核心收益","p":"","max":5,"base":true},{"id":"patternSense","name":"Pattern sense","zh":"排布直觉","tag":"读谱","desc":"从复杂排布失误中恢复速度加快 +{v}%","p":"","max":5,"per":1},{"id":"steadyEyes","name":"Steady eyes","zh":"稳健动态视力","tag":"防暴死","desc":"超出读谱上限的怪排布 Miss 减少 {v}%","p":"patternSense","max":5,"per":12},{"id":"rhythmSense","name":"Rhythm sense","zh":"节奏感知","tag":"读谱","desc":"变速/切分复杂节奏型的判定误差降低 {v}%","p":"","max":5,"per":1.5},{"id":"offBeat","name":"Off-beat","zh":"反拍掌控","tag":"读谱","desc":"弱拍/反拍音符的准度偏移降低 {v}%","p":"rhythmSense","max":5,"per":1},{"id":"twoRhythms","name":"Two rhythms","zh":"双轨复节奏","tag":"读谱","desc":"左右手不同节奏型（复节奏）干扰降低 {v}%","p":"rhythmSense","max":5,"per":5},{"id":"shapeReading","name":"Shape reading","zh":"形状识别","tag":"读谱","desc":"快速识别常见多押形状，读谱负担降 {v}%","p":"","max":5,"per":1},{"id":"trillHands","name":"Trill hands","zh":"交互读谱","tag":"读谱","desc":"复杂交互/分叉交互排布稳定性 +{v}%","p":"shapeReading","max":5,"per":1.5},{"id":"settleIn","name":"Settle in","zh":"进入状态","tag":"读谱","desc":"连续读完前 {v} 个和弦形状后立刻进入读谱稳态","p":"shapeReading","max":3,"per":1},{"id":"familiarShapes","name":"Familiar shapes","zh":"熟悉键型","tag":"读谱","desc":"单局内额外记住最近 {v} 种高频和弦键型","p":"settleIn","max":5,"per":3},{"id":"graceNotes","name":"Grace notes","zh":"装饰音处理","tag":"读谱","desc":"微偏移装饰音（Grace Notes）误判率降 {v}%","p":"","max":5,"per":5}],"sv":[{"id":"waveRider","name":"Wave rider","zh":"踏浪者","tag":"基础","desc":"提升 SV 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"undertow","name":"Undertow","zh":"暗流掌控","tag":"基础","desc":"强化 SV 技能树核心收益","p":"","max":5,"base":true},{"id":"speedReader","name":"Speed reader","zh":"高速突袭读谱","tag":"SV","desc":"突然加速冲来的 SV 音符难度降 {v}%","p":"","max":5,"per":0.2},{"id":"brake","name":"Brake","zh":"急刹掌控","tag":"SV","desc":"骤降减速 SV 音符的判定难度降 {v}%","p":"speedReader","max":5,"per":0.5},{"id":"lateLook","name":"Late look","zh":"高位抗干扰","tag":"SV","desc":"屏幕上方剧烈变速视觉干扰降低 {v}%","p":"speedReader","max":5,"per":0.2},{"id":"dejaVu","name":"Déjà vu","zh":"似曾相识","tag":"SV","desc":"{v}% 概率认出曲目更早出现过的相同 SV 段","p":"","max":5,"per":3},{"id":"looseMatch","name":"Loose match","zh":"模糊匹配","tag":"SV","desc":"SV 段差异放宽 {v}% 仍可按重复段处理","p":"dejaVu","max":5,"per":0.5},{"id":"oldNews","name":"Old news","zh":"轻车熟路","tag":"SV","desc":"识别出的重复 SV 段难度进一步降低 {v}%","p":"dejaVu","max":5,"per":2},{"id":"shakeItOff","name":"Shake it off","zh":"甩开晕眩","tag":"SV","desc":"离开 SV 段后的视觉/节奏恢复加速 +{v}%","p":"","max":5,"per":0.25},{"id":"softLanding","name":"Soft landing","zh":"软着陆","tag":"防暴死","desc":"超限 SV 段内的 Miss 概率降低 {v}%","p":"shakeItOff","max":5,"per":0.25},{"id":"svSurfer","name":"SV surfer","zh":"SV 冲浪","tag":"准度","desc":"SV 导致的早判/晚判准度漂移减少 {v}%","p":"softLanding","max":5,"per":5}],"memory":[{"id":"thoroughLearner","name":"Thorough learner","zh":"深度学习","tag":"基础","desc":"提升 Memory 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"prodigy","name":"Prodigy","zh":"过目不忘","tag":"基础","desc":"强化 Memory 技能树核心收益","p":"","max":5,"base":true},{"id":"beatmapStudy","name":"Beatmap study","zh":"谱面研读","tag":"记谱","desc":"单张谱面记忆学习速度加快 +{v}%","p":"","max":5,"per":10},{"id":"learnFromFailure","name":"Learn from failure","zh":"败中求进","tag":"记谱","desc":"即使 Fail 也能获得相当于 Pass {v}% 的记谱进度","p":"beatmapStudy","max":5,"per":20},{"id":"educatedGuess","name":"Educated guess","zh":"举一反三","tag":"记谱","desc":"打一张图顺带记住同曲集其他难度 {v}% 进度","p":"beatmapStudy","max":5,"per":10},{"id":"mapperAdvantage","name":"Mapper advantage","zh":"熟图师加成","tag":"记谱","desc":"熟悉作者（Mapper）的谱面学习速度 +{v}%","p":"educatedGuess","max":5,"per":10},{"id":"longMemory","name":"Long memory","zh":"长期记忆","tag":"记谱","desc":"已记忆谱面的遗忘衰减速度减慢 {v}%","p":"","max":5,"per":10},{"id":"personalFavorites","name":"Personal favorites","zh":"常驻收藏","tag":"记谱","desc":"锁定 {v} 张最爱谱面永不遗忘","p":"longMemory","max":5,"per":1},{"id":"muscleMemory","name":"Muscle memory","zh":"肌肉记忆","tag":"记谱","desc":"Memory 转生后仍保留 {v}% 已学谱面记忆","p":"longMemory","max":5,"per":10},{"id":"accurateMemory","name":"Accurate memory","zh":"精准回忆","tag":"准度","desc":"已熟记谱面额外获得 +{v} 级准度加成","p":"muscleMemory","max":5,"per":1}],"focus":[{"id":"deepFocus","name":"Deep focus","zh":"深度专注","tag":"基础","desc":"提升 Focus 经验倍率（随基因环强度放大）","p":"","max":5,"base":true},{"id":"inTheZone","name":"In the zone","zh":"心流之境","tag":"基础","desc":"强化 Focus 技能树核心收益","p":"","max":5,"base":true},{"id":"steady","name":"Steady","zh":"稳如磐石","tag":"防断连","desc":"局内突发手抖/断连（Choke）概率降 {v}%","p":"","max":5,"per":10},{"id":"smallChokes","name":"Small chokes","zh":"轻微失误","tag":"准度","desc":"发生断连时引发的后续准度偏移减少 {v}%","p":"steady","max":5,"per":10},{"id":"cleanReleases","name":"Clean releases","zh":"不断尾判","tag":"LN","desc":"发生断连时绝不连累正在按住的面条尾判","p":"smallChokes","max":1},{"id":"unshakeable","name":"Unshakeable","zh":"心如止水","tag":"防暴死","desc":"高压难段中手抖变成 Miss 的概率降 {v}%","p":"","max":5,"per":10},{"id":"thickSkin","name":"Thick skin","zh":"大心脏","tag":"防断连","desc":"段落难度需高出 {v}% 才会动摇你的心态","p":"unshakeable","max":5,"per":4},{"id":"flowState","name":"Flow state","zh":"连击心流","tag":"防断连","desc":"达成 100+ Combo 后断连概率降低 {v}%","p":"","max":5,"per":5},{"id":"clutch","name":"Clutch","zh":"残局大心脏","tag":"防暴死","desc":"曲目最后 {v}% 段落内，断连变 Miss 概率降 {v}%","p":"flowState","max":5,"per":10},{"id":"attentionSpan","name":"Attention span","zh":"专注时长","tag":"防漂移","desc":"长曲开始走神漂移前的稳态时间延长 +{v} 秒","p":"","max":5,"per":5},{"id":"slowFade","name":"Slow fade","zh":"缓步衰减","tag":"防漂移","desc":"专注开始滑坡后的衰减速度减慢 {v}%","p":"attentionSpan","max":5,"per":20},{"id":"steadyHands","name":"Steady hands","zh":"稳手抗抖","tag":"准度","desc":"走神后判定来回大幅摇摆幅度降低 {v}%","p":"","max":5,"per":10},{"id":"anchored","name":"Anchored","zh":"锚定中心","tag":"准度","desc":"走神后判定整体偏早/偏晚漂移量减少 {v}%","p":"steadyHands","max":5,"per":10},{"id":"secondWind","name":"Second wind","zh":"间奏回神","tag":"防漂移","desc":"曲中 ≥5 秒休息段可恢复 +{v} 秒专注时长","p":"","max":5,"per":5},{"id":"freshStart","name":"Fresh start","zh":"满血重启","tag":"防漂移","desc":"曲中 ≥15 秒长休息段直接全额回满专注状态","p":"secondWind","max":1}]};
+
+function spFmtGeneVal(node, lv, ringStrength = 1) {
+	if (!node || !node.per) return null;
+	const effLv = Math.max(0, Number(lv || 0)) * (ringStrength > 0 ? ringStrength : 1);
+	if (effLv <= 0) return 0;
+	if (node.dim) {
+		const pct = 100 * (1 - Math.pow(1 - node.per / 100, effLv));
+		return Math.round(pct * 10) / 10;
+	}
+	return Math.round(node.per * effLv * 100) / 100;
+}
+
+function spRenderGeneDesc(node, curLv, ringStrength) {
+	const d = String(node.desc || "");
+	if (!d.includes("{v}")) return d;
+	const perV = node.per != null ? node.per : 1;
+	const maxV = spFmtGeneVal(node, node.max, ringStrength > 0 ? ringStrength : 1);
+	if (curLv > 0) {
+		const curV = spFmtGeneVal(node, curLv, ringStrength > 0 ? ringStrength : 1);
+		return d.replace(/\{v\}/g, `${curV} (满级 ${maxV})`);
+	}
+	return d.replace(/\{v\}/g, node.dim ? `约 ${perV}%/档 → 满级 ${maxV}` : `${perV}/级 → 满级 ${maxV}`);
+}
+
 function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfileSynced }) {
 	const skills = data?.skills || SKILLS_7K;
 	const [subView, setSubView] = React.useState("eta"); // eta | genes
-	const [goalMode, setGoalMode] = React.useState("prestige"); // next | prestige | target
+	const [treeSkill, setTreeSkill] = React.useState("accuracy");
+	const [treeQuery, setTreeQuery] = React.useState("");
+	const [treeTag, setTreeTag] = React.useState("all");
+	const [inspSkill, setInspSkill] = React.useState("focus");
+	const [simRingMode, setSimRingMode] = React.useState(false);
+	const [goalMode, setGoalMode] = React.useState("prestige"); // next | prestige | smart | target
+	const [smartAlgo, setSmartAlgo] = React.useState(() => {
+		try {
+			const s = localStorage.getItem("smartupgrades_method");
+			return s === "optimal_routes" ? "optimal_routes" : "farmhelper";
+		} catch { return "farmhelper"; }
+	});
 	const [targetLvStr, setTargetLvStr] = React.useState("100");
 	const [paceSrc, setPaceSrc] = React.useState("queue"); // queue | h1 | h24 | session | playlist
 	const [selPlId, setSelPlId] = React.useState(() => String(data?.nativePlaylists?.[0]?.id || ""));
@@ -11038,15 +11109,25 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 
 	const targetLvNum = clamp(parseInt(targetLvStr, 10) || 100, 1, 5000);
 
+	const activeGeneticsForSu = liveState?.genetics || apiProfile?.genetics || null;
+
 	const etaRows = React.useMemo(() => {
 		return skills.map((sk) => {
 			const s = mergedSkills[sk] || { level: 0, xp: 0, prestige: 0, upgrades: 0, overdrive: 0, lifetimeXp: 0 };
 			const reqPrestLv = spPrestigeReqLevel(s.prestige);
 			const canPrest = s.level >= reqPrestLv;
-			const goalLv = goalMode === "next" ? (s.level + 1) : goalMode === "prestige" ? reqPrestLv : targetLvNum;
+			const odBonus = spGetSkillOverdriveBonus(activeGeneticsForSu, sk);
+			const su = spSmartUpgradeAdvise(s, odBonus, smartAlgo);
+			const goalLv = goalMode === "next"
+				? (s.level + 1)
+				: goalMode === "prestige"
+					? reqPrestLv
+					: goalMode === "smart"
+						? su.targetLevel
+						: targetLvNum;
 			const curAbsXp = spXpBelow(s.level) + Math.max(0, s.xp);
-			const goalAbsXp = spXpBelow(goalLv);
-			const needXp = Math.max(0, goalAbsXp - curAbsXp);
+			const goalAbsXp = goalMode === "smart" ? spXpAtFloatLevel(goalLv) : spXpBelow(goalLv);
+			const needXp = (goalMode === "smart" && (su.buyNow || su.prestigeReady)) ? 0 : Math.max(0, goalAbsXp - curAbsXp);
 			const gained = Number(paceInfo.gained?.[sk] || 0);
 
 			let rateH = Number(paceInfo.perHour?.[sk] || 0);
@@ -11107,6 +11188,7 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 				...s,
 				reqPrestLv,
 				canPrest,
+				su,
 				goalLv,
 				needXp,
 				rateH,
@@ -11120,12 +11202,12 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 		}).sort((a, b) => {
 			const aDone = a.needXp <= 0;
 			const bDone = b.needXp <= 0;
-			if (goalMode === "prestige" && aDone !== bDone) return aDone ? -1 : 1;
-			if (goalMode !== "prestige" && aDone !== bDone) return aDone ? 1 : -1;
+			if ((goalMode === "prestige" || goalMode === "smart") && aDone !== bDone) return aDone ? -1 : 1;
+			if (goalMode !== "prestige" && goalMode !== "smart" && aDone !== bDone) return aDone ? 1 : -1;
 			if (Number.isFinite(a.etaH) !== Number.isFinite(b.etaH)) return Number.isFinite(a.etaH) ? -1 : 1;
 			return (a.etaH - b.etaH) || (b.rateH - a.rateH) || (b.level - a.level);
 		});
-	}, [skills, mergedSkills, goalMode, targetLvNum, paceInfo, data?.xpPace, skillThermalCtx]);
+	}, [skills, mergedSkills, goalMode, smartAlgo, activeGeneticsForSu, targetLvNum, paceInfo, data?.xpPace, skillThermalCtx]);
 
 	// Genes analysis (reads host.state.current().genes / genetics, with fallback to apiProfile.genetics)
 	const genesAnalysis = React.useMemo(() => {
@@ -11249,512 +11331,436 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 		[data?.ruleset, skills, mergedSkills, liveWarmup, apiProfile?.warmup, data?.warmup, skillThermalCtx],
 	);
 
+	const selRow = etaRows.find((r) => r.skill === inspSkill) || etaRows[0] || null;
+	const selEt = selRow ? spEtTierInfo(spEffectiveLevelOf(selRow)) : null;
+	const selAdv = selRow ? spPrestigeAdvice(selRow.skill, selRow, { ruleset: "mania7k", immuneSet: data?.immuneSet, genetics: activeGenetics }) : null;
+	const selMult = selRow ? (data?.xpMultState?.bySkill?.[selRow.skill]?.curMult ?? spCalcOfficialXpMult(selRow.upgrades, selRow.overdrive, selRow.prestige)) : 1;
+
+	const heldGeneMap = React.useMemo(() => {
+		const m = new Map();
+		const rawG = activeGenetics?.genes;
+		if (Array.isArray(rawG)) {
+			for (const g of rawG) if (g?.id) m.set(g.id, Number(g.tier ?? g.level ?? g.rank ?? 0));
+		} else if (rawG && typeof rawG === "object") {
+			for (const [k, v] of Object.entries(rawG)) if (Number.isFinite(Number(v))) m.set(k, Number(v));
+		}
+		return m;
+	}, [activeGenetics]);
+
+	const ringOrder = ["accuracy", "ln", "independence", "speed", "stamina", "jacks", "technical", "sv", "memory", "focus"];
+
+	const renderAstrolabeSvg = () => {
+		const CX = 150, CY = 150, R = 106;
+		const pts = ringOrder.map((sk, idx) => {
+			const ang = (idx / ringOrder.length) * Math.PI * 2 - Math.PI / 2;
+			const ndSim = ringSim.nodes.find((n) => n.skill === sk);
+			const str = simRingMode ? (ndSim?.simStr ?? 0) : spGetGeneStrength(activeGenetics, sk);
+			return {
+				sk,
+				idx,
+				x: CX + Math.cos(ang) * R,
+				y: CY + Math.sin(ang) * R,
+				str,
+				isFocusTree: treeSkill === sk,
+				deltaPct: ndSim?.xpDeltaPct ?? 0,
+			};
+		});
+		return h(
+			"svg",
+			{ viewBox: "0 0 300 300", className: "c7-astro-svg" },
+			h("circle", { cx: CX, cy: CY, r: R, fill: "none", stroke: "rgba(180, 208, 240, 0.14)", strokeWidth: 1.2 }),
+			h("circle", { cx: CX, cy: CY, r: 52, fill: "rgba(15, 20, 29, 0.9)", stroke: "rgba(56, 232, 214, 0.22)", strokeWidth: 1 }),
+			// Highlight active radiation arcs
+			pts.map((p, i) => {
+				const nxt = pts[(i + 1) % pts.length];
+				const lit = p.str > 0 && nxt.str > 0;
+				return h("line", {
+					key: `arc-${p.sk}`,
+					x1: p.x, y1: p.y, x2: nxt.x, y2: nxt.y,
+					stroke: lit ? "rgba(56, 232, 214, 0.55)" : "rgba(180, 208, 240, 0.08)",
+					strokeWidth: lit ? 2.2 : 1,
+				});
+			}),
+			// Center readout
+			h("text", { x: CX, y: CY - 7, textAnchor: "middle", fill: "#eef4fb", fontSize: "12.5", fontWeight: "800" }, SKILL_SHORT[treeSkill]?.[0] || treeSkill),
+			h("text", { x: CX, y: CY + 11, textAnchor: "middle", fill: "#38e8d6", fontSize: "10.5", fontWeight: "700" }, simRingMode ? "预演切树模式" : `环效 ×${(pts.find((x) => x.sk === treeSkill)?.str ?? 0).toFixed(1)}`),
+			// 10 Skill Nodes
+			pts.map((p) => {
+				const [en, zh] = SKILL_SHORT[p.sk] || [p.sk, ""];
+				const fill = p.str >= 1 ? "rgba(56, 232, 214, 0.24)" : p.str > 0 ? "rgba(44, 212, 164, 0.16)" : "#121823";
+				const stroke = p.isFocusTree ? "#f5a524" : p.str >= 1 ? "#38e8d6" : p.str > 0 ? "#2cd4a4" : "rgba(180, 208, 240, 0.22)";
+				return h(
+					"g",
+					{
+						key: p.sk,
+						style: { cursor: "pointer" },
+						onClick: () => {
+							setTreeSkill(p.sk);
+							setTreeQuery("");
+							setTreeTag("all");
+							if (simRingMode) toggleSimRingPick(p.sk);
+						},
+					},
+					p.isFocusTree && h("circle", { cx: p.x, cy: p.y, r: 26, fill: "none", stroke: "rgba(245, 165, 36, 0.45)", strokeWidth: 1.5, strokeDasharray: "3 2" }),
+					h("circle", { cx: p.x, cy: p.y, r: 22, fill, stroke, strokeWidth: p.str >= 1 || p.isFocusTree ? 2 : 1.2 }),
+					h("text", { x: p.x, y: p.y - 2, textAnchor: "middle", fill: "#eef4fb", fontSize: "9.5", fontWeight: "750" }, en.slice(0, 5)),
+					h("text", { x: p.x, y: p.y + 10, textAnchor: "middle", fill: p.str >= 1 ? "#38e8d6" : p.str > 0 ? "#6ee7b7" : "#64758c", fontSize: "8.8", fontWeight: "700" }, p.str > 0 ? `×${p.str}` : zh),
+				);
+			}),
+		);
+	};
+
 	return h(
 		"div",
 		{ style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" } },
 		h(
 			"div",
-			{ className: "metric-bar" },
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "当前估算总速"), h("span", { className: "metric-v v-rose" }, `${fmtXP(totalHourlyXp)}/h`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "可转生技能"), h("span", { className: `metric-v ${readyPrestCnt > 0 ? "v-mint" : ""}` }, `${readyPrestCnt} 项`)),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "最近达成"), h("span", { className: "metric-v v-gold" }, fastestEta ? `${SKILL_SHORT[fastestEta.skill]?.[0] || fastestEta.skill} · ${spFmtEta(fastestEta.etaH)}` : "-")),
-			paceInfo.thermalSummary &&
-				h(
-					"div",
-					{
-						className: "metric-item",
-						title: `长时挂机稳态模拟：热身 ${Math.round(paceInfo.thermalSummary.steadyBar * 100)}% ${paceInfo.thermalSummary.steadyStage.label}（区间 ${Math.round(paceInfo.thermalSummary.minBar * 100)}%–${Math.round(paceInfo.thermalSummary.maxBar * 100)}%，物理技能 XP 留存 ${Math.round(paceInfo.thermalSummary.avgFatXp * 100)}%，物理发挥 fR ≈ ${Math.round(paceInfo.thermalSummary.avgStrength * 100)}%）`,
-					},
-					h("span", { className: "metric-k" }, "歌单热身稳态"),
-					h(
-						"span",
-						{ className: `metric-v ${paceInfo.thermalSummary.fatiguedPct > 0 || paceInfo.thermalSummary.coldPct > 0 ? "v-rose" : "v-mint"}` },
-						`${Math.round(paceInfo.thermalSummary.steadyBar * 100)}% ${paceInfo.thermalSummary.steadyStage.label.split(" ")[0]}${paceInfo.thermalSummary.avgFatXp < 0.96 ? ` · 物理XP×${Math.round(paceInfo.thermalSummary.avgFatXp * 100)}%` : paceInfo.thermalSummary.avgStrength < 0.90 ? ` · 发挥${Math.round(paceInfo.thermalSummary.avgStrength * 100)}%` : ""}`,
-					),
-				),
-			h("div", { className: "metric-item" }, h("span", { className: "metric-k" }, "可购基因"), h("span", { className: "metric-v v-mint" }, `${genesAnalysis.affordable.length} 项`)),
-			h("span", { className: "spacer" }),
-			subView === "eta" && accDiag.text &&
-				h(
-					"span",
-					{ className: `hint-chip ${accDiag.severity === "warn" ? "" : "is-ok"}`, title: accDiag.text },
-					"准度诊断 ⓘ",
-				),
-		),
-		h(
-			"div",
-			{ className: "ctrl-bar" },
+			{ className: "c7-subbar" },
 			h(
 				"div",
-				{ className: "ctrl-row" },
+				{ className: "seg" },
+				[
+					["eta", "10技仪表卡"],
+					["tree", `7K 基因星盘 (115)`],
+				].map(([id, lbl]) => h("button", { key: id, className: subView === id || (id === "tree" && subView === "genes") ? "on" : "", onClick: () => setSubView(id) }, lbl)),
+			),
+			subView === "eta" &&
 				h(
 					"div",
 					{ className: "seg" },
-					[
-						["eta", "技能升级与转生 ETA"],
-						["genes", `基因顾问 (${genesAnalysis.affordable.length})`],
-					].map(([id, lbl]) => h("button", { key: id, className: subView === id ? "on" : "", onClick: () => setSubView(id) }, lbl)),
+					[["prestige", "转生"], ["smart", "SmartUp"], ["next", "下一级"], ["target", "目标"]].map(([id, lbl]) =>
+						h("button", { key: id, className: goalMode === id ? "on" : "", onClick: () => setGoalMode(id) }, lbl),
+					),
 				),
-				subView === "eta" &&
-					h(
-						"div",
-						{ className: "seg", title: "选择倒计时目标：下一级 / 转生门槛 (100+P) / 自定义目标等级" },
-						[
-							["next", "下一级"],
-							["prestige", "转生"],
-							["target", "目标级"],
-						].map(([id, lbl]) => h("button", { key: id, className: goalMode === id ? "on" : "", onClick: () => setGoalMode(id) }, lbl)),
-					),
-				subView === "eta" && goalMode === "target" &&
-					h("input", {
-						className: "inp",
-						style: { width: "64px", padding: "4px 7px" },
-						type: "number",
-						min: 1,
-						max: 5000,
-						value: targetLvStr,
-						onMouseDown: grabFocus,
-						onChange: (e) => setTargetLvStr(e.target.value),
-						title: "自定义目标等级",
-					}),
-				subView === "eta" &&
-					h(
-						"select",
-						{
-							value: paceSrc,
-							onMouseDown: grabFocus,
-							onChange: (e) => setPaceSrc(e.target.value),
-							title: `选择用于预测耗时（ETA）的 XP/h 基准（当前：${paceInfo.label}）`,
-							style: { maxWidth: "185px" },
-						},
-						h("option", { value: "queue" }, liveQueue ? `基准: 实时队列 (${liveQueue.entries.length}首)` : "基准: 实时队列"),
-						h("option", { value: "h1" }, "基准: 近 1h 实测"),
-						h("option", { value: "h24" }, "基准: 近 24h 均值"),
-						h("option", { value: "session" }, "基准: 本次会话"),
-						h("option", { value: "playlist" }, "基准: 已保存歌单"),
-					),
-				subView === "eta" && paceSrc === "playlist" && playlists.length > 0 &&
-					h(
-						"select",
-						{
-							value: selPlId,
-							onMouseDown: grabFocus,
-							onChange: (e) => setSelPlId(e.target.value),
-							title: "选择任意已保存歌单估算其挂机转生耗时",
-							style: { maxWidth: "190px" },
-						},
-						playlists.map((p) => h("option", { key: p.id, value: String(p.id) }, `${p.name} (${p.entries?.length || 0}首)`)),
-					),
-				h("span", { className: "spacer" }),
-				apiProfile &&
-					h(
-						"span",
-						{ className: "sync-pill", title: `已接入实时角色快照 (${apiProfile.rawMe ? "host.api.me" : "Public /v1/"})` },
-						h("span", { className: "sdot sdot-pass" }),
-						apiProfile.rawMe ? "SDK 已同步" : "档案已同步",
-					),
+			subView === "eta" && goalMode === "smart" &&
 				h(
-					"button",
-					{ className: "btn", disabled: syncing, onClick: doSyncApi, title: "通过 host.api.me 与公开角色接口同步最新精准等级、热身状态、Overdrive 与基因数据" },
-					syncing ? "同步中..." : apiProfile ? "刷新精度" : "联网同步",
+					"div",
+					{ className: "seg", title: "联动 SmartUpgrades 两种升级规划算法：FarmHelper 实时搜索 vs Optimal Prestige Routes 查表" },
+					[["farmhelper", "FarmHelper"], ["optimal_routes", "最优路线"]].map(([id, lbl]) =>
+						h("button", { key: id, className: smartAlgo === id ? "on" : "", onClick: () => setSmartAlgo(id) }, lbl),
+					),
 				),
-			),
+			subView === "eta" && goalMode === "target" &&
+				h("input", { className: "inp", style: { width: "62px", padding: "3px 7px" }, type: "number", min: 1, max: 5000, value: targetLvStr, onMouseDown: grabFocus, onChange: (e) => setTargetLvStr(e.target.value) }),
+			subView === "eta" &&
+				h(
+					"div",
+					{ className: "seg" },
+					[["queue", "实时队列"], ["h1", "近1h"], ["h24", "近24h"], ["playlist", "已存歌单"]].map(([id, lbl]) =>
+						h("button", { key: id, className: paceSrc === id ? "on" : "", onClick: () => setPaceSrc(id) }, lbl),
+					),
+				),
+			subView === "eta" && paceSrc === "playlist" && playlists.length > 0 &&
+				h(
+					"select",
+					{ value: String(selPlId), onMouseDown: grabFocus, onChange: (e) => setSelPlId(e.target.value), style: { maxWidth: "180px", padding: "3px 8px" } },
+					playlists.map((p) => h("option", { key: String(p.id), value: String(p.id) }, p.name)),
+				),
+			h("span", { className: "spacer" }),
+			h("span", { className: "stat-plain" }, `总速 ${fmtXP(totalHourlyXp)}/h · 可转 ${readyPrestCnt}`),
+			h("button", { className: "btn btn-xs", disabled: syncing, onClick: doSyncApi }, syncing ? "同步中..." : "同步角色"),
 		),
-		syncErr &&
-			h("div", { className: "notice-strip err" }, h("span", { className: "status-err" }, syncErr)),
-		h(
-			"div",
-			{ className: "table-wrap" },
-			subView === "eta"
-				? h(
-						"table",
-						null,
-						h(
-							"thead",
-							null,
-							h(
-								"tr",
-								null,
-								h("th", null, "技能"),
-								h("th", { className: "num" }, "当前等级"),
-								h("th", { className: "ctr" }, "状态 / 实时倍率"),
-								h("th", { className: "num" }, "估算时速 XP/h"),
-								h("th", { className: "num" }, goalMode === "next" ? "距下一级" : goalMode === "prestige" ? "距转生" : `距 Lv.${targetLvNum}`),
-								h("th", { className: "ctr" }, goalMode === "next" ? "预计升级" : goalMode === "prestige" ? "预计转生" : `预计 Lv.${targetLvNum}`),
-								h("th", { className: "ctr" }, "操作"),
-							),
-						),
-						h(
-							"tbody",
-							null,
-							etaRows.map((r) => {
-								const [en, zh] = SKILL_SHORT[r.skill] || [r.skill, ""];
-								const etaDone = r.needXp <= 0;
-								const lvPct = Math.round(spLevelProgress(r.level, r.xp) * 100);
-								const isImm = data?.immuneSet?.has(r.skill);
-								const etaPillCls = etaDone ? "pill-pass" : Number.isFinite(r.etaH) && r.etaH <= 24 ? "pill-xp" : Number.isFinite(r.etaH) ? "pill" : r.etaStatus === "once_short" ? "pill-risk" : "pill-unk";
-								const effLv = spEffectiveLevelOf(r);
-								const etInfo = spEtTierInfo(effLv);
-								const prestAdv = spPrestigeAdvice(r.skill, r, {
-									ruleset: data?.ruleset || "mania7k",
-									immuneSet: data?.immuneSet,
-									genetics: activeGenetics,
-								});
-								const focusExtra = (r.skill === "focus" || r.skill === "concentration")
-									? ` · 稳态≤${fmtTime(spFocusDriftModel(effLv).driftHoldSec)}`
-									: "";
-								const curM = spSkillXpMultiplier(r.upgrades, r.overdrive, r.prestige);
-								const cal = data?.xpMultState?.bySkill?.[r.skill];
-								const calTag = cal?.mode === "live-exact" ? "实时精确归一化" : cal?.mode === "anchor" ? `已锚点校准(${cal.anchorCount}图)` : cal?.mode === "epoch-est" ? "转生纪元估算(打1局锁定)" : "历史基准";
-								return h(
-									"tr",
-									{ key: r.skill },
-									h(
-										"td",
-										{ title: etInfo.tip },
-										h(
-											"div",
-											{ className: "map-name" },
-											h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}`, style: { marginRight: "6px" }, title: isImm ? "免疫 Mindblock" : "受 Mindblock 衰减" }),
-											`${en} `,
-											h("span", { className: "xp-sub" }, zh),
-										),
-										h("div", { className: "map-ver" }, `Lv.${r.reqPrestLv}转${(r.level > 0 || r.prestige > 0) ? ` · ${etInfo.shortLabel}` : ""}${focusExtra}`),
-									),
-									h(
-										"td",
-										{ className: "num" },
-										h(
-											"div",
-											{ className: "lv-cell", title: `当前等级进度 ${lvPct}% (${fmtXP(r.xp)} / ${fmtXP(spXpForLevel(r.level))} XP) · 局内有效级 ${effLv.toFixed(1)}` },
-											h(
-												"div",
-												{ className: "lv-row" },
-												h("span", { className: "xp-main" }, spFmtLevel(r.level, r.xp)),
-												r.level < 100 && h("span", { className: "lv-pct" }, `${lvPct}%`),
-											),
-											h("div", { className: "lv-bar" }, h("div", { className: `lv-fill ${r.canPrest ? "is-ready" : ""}`, style: { width: `${clamp(lvPct, 3, 100)}%` } })),
-										),
-									),
-									h(
-										"td",
-										{ className: "ctr", title: `转生 P${r.prestige} · 升级 U${r.upgrades} · Overdrive ${r.overdrive.toFixed(2)}σ · 官方倍率 ×${curM.toFixed(2)} (${calTag})` },
-										h(
-											"div",
-											{ className: "stat-cluster", style: { gap: "7px" } },
-											h("span", { className: "stat-plain" }, `P${r.prestige} · U${r.upgrades}${r.overdrive > 0 ? ` · ${r.overdrive.toFixed(1)}σ` : ""}`),
-											h("span", { className: "stat-mult" }, `×${curM.toFixed(2)}`),
-											prestAdv && h("span", { className: `pill ${prestAdv.cls}`, title: prestAdv.tip }, prestAdv.tag),
-										),
-									),
-									h(
-										"td",
-										{ className: "num" },
-										h("div", { className: "mint-main" }, r.rateH > 0 ? `${fmtXP(r.rateH)}/h` : "-"),
-										r.gained > 0 && h("div", { className: "map-ver" }, `本期 +${fmtXP(r.gained)}`),
-									),
-									h("td", { className: "num xp-sub" }, etaDone ? "0" : fmtXP(r.needXp)),
-									h(
-										"td",
-										{ className: "ctr", title: r.etaTip || undefined },
-										h(
-											"div",
-											{ className: "eta-stack" },
-											h(
-												"span",
-												{ className: `pill ${etaPillCls}` },
-												etaDone
-													? (goalMode === "prestige" ? "可转生" : "已达成")
-													: Number.isFinite(r.etaH)
-														? `约 ${spFmtEta(r.etaH)}`
-														: r.etaStatus === "once_short"
-															? "单轮不足"
-															: r.etaStatus === "overflow"
-																? ">1年"
-																: "无产出",
-											),
-											r.etaSub && h("span", { className: "eta-meta" }, r.etaSub),
-										),
-									),
-									h(
-										"td",
-										{ className: "ctr" },
-										h(
-											"button",
-											{
-												className: "btn btn-xs btn-accent",
-												onClick: () => onFocusSkillPlanner?.(r.skill),
-												title: `跳转 Peak 智能编排并一键锁定 ${en} 专属防衰减转生歌单`,
-											},
-											"冲单",
-										),
-									),
-								);
-							}),
-						),
-					)
-				: h(
+		subView === "eta"
+			? h(
+					"div",
+					{ className: "c7-split" },
+					// ── 2x5 Clean Skill Instrument Cards (Zero 7-Col Table!) ──
+					h(
 						"div",
-						{ className: "genes-wrap" },
-						h(
-							"div",
-							{ className: "gene-card" },
-							h(
+						{ className: "c7-sk-cards" },
+						etaRows.map((r) => {
+							const [en, zh] = SKILL_SHORT[r.skill] || [r.skill, ""];
+							const isImm = Boolean(data?.immuneSet?.has(r.skill));
+							const adv = spPrestigeAdvice(r.skill, r, { ruleset: "mania7k", immuneSet: data?.immuneSet, genetics: activeGenetics });
+							const progPct = clamp(Math.round(spLevelProgress(r.level, r.xp) * 100), 0, 100);
+							const etaTxt = goalMode === "smart"
+								? (r.su?.prestigeReady ? "可转生" : r.su?.buyNow ? `⚡ 立升 U${r.su.nextStep.upgrade}` : r.needXp <= 0 ? "已达成" : Number.isFinite(r.etaH) ? spFmtEta(r.etaH) : "待排程")
+								: (r.needXp <= 0 ? (r.canPrest ? "已满可转" : "已达成") : Number.isFinite(r.etaH) ? spFmtEta(r.etaH) : "待排程");
+							const smartBadge = goalMode === "smart" && r.su?.nextStep
+								? `U${r.su.nextStep.upgrade} @ Lv.${spSuFmtLv(r.su.nextStep.level)}`
+								: null;
+							const mult = data?.xpMultState?.bySkill?.[r.skill]?.curMult ?? spCalcOfficialXpMult(r.upgrades, r.overdrive, r.prestige);
+							return h(
 								"div",
-								{ className: "gene-card-head" },
-								h("span", { className: "gene-card-title" }, h("span", { className: "brand-pip" }), "当前可购买基因 · 按 XP / Climaxx (λ) 性价比排序", h("span", { className: "badge" }, `${genesAnalysis.affordable.length} 项`)),
-								h("span", { className: "gene-card-sub" }, "下档价格 = round(100 × 1.08ⁿ) λ · 仅对可量化 XP 增益排序"),
-							),
-							!genesAnalysis.affordable.length
-								? h(
-										"div",
-										{ className: "empty", style: { padding: "22px 16px" } },
-										h("div", { className: "empty-title" }, "暂无可立即购买的基因"),
-										h("div", { className: "empty-desc" }, genesAnalysis.hasLiveGenetics ? "当前所有触达技能树的下一档基因 Climaxx (λ) 尚未攒够，请参考下方技能树攒点与 Overdrive 转化进度。" : "游戏主界面尚未载入实时基因环状态，可先在游戏内点开一次角色基因页，或点击右上角「刷新角色精度」。"),
-									)
-								: h(
-										"table",
-										null,
-										h(
-											"thead",
-											null,
-											h(
-												"tr",
-												null,
-												h("th", { className: "ctr" }, "#"),
-												h("th", null, "基因名称 / 所属树"),
-												h("th", { className: "ctr" }, "档位"),
-												h("th", { className: "num" }, "消耗 Climaxx"),
-												h("th", { className: "num" }, "理论 XP 净增"),
-												h("th", { className: "num" }, "每 100λ 收益"),
-												h("th", null, "说明 / 附带效果"),
-											),
-										),
-										h(
-											"tbody",
-											null,
-											genesAnalysis.affordable.map(({ gene, gain }, i) =>
-												h(
-													"tr",
-													{ key: `${gene.id}-${gene.tier}` },
-													h("td", { className: `ctr rank ${i === 0 ? "rank-1" : ""}` }, i + 1),
-													h(
-														"td",
-														null,
-														h("div", { className: "map-name" }, gene.name || gene.id, i === 0 && gain && h("span", { className: "pill pill-pass", style: { marginLeft: "6px" } }, "最优 ROI")),
-														h("div", { className: "map-ver" }, `${SKILL_LABELS[gene.skill] || gene.skill}${gain ? ` · 环强度 ×${gain.strength.toFixed(1)}` : ""}`),
-													),
-													h("td", { className: "ctr" }, h("span", { className: "pill" }, `T${gene.tier}`)),
-													h("td", { className: "num xp-main" }, `${gene.price} λ`),
-													h("td", { className: "num mint-main" }, gain ? `+${gain.xpPct.toFixed(2)}%` : "-"),
-													h("td", { className: "num" }, gain ? `+${(gain.perClimaxx * 10000).toFixed(2)}%` : "-"),
-													h("td", { className: "xp-sub" }, gene.does || (gain?.overdrivePct ? `Overdrive +${gain.overdrivePct.toFixed(1)}%` : "局内触发特效")),
-												),
-											),
-										),
-									),
-						),
-						h(
-							"div",
-							{ className: "gene-card" },
-							h(
-								"div",
-								{ className: "gene-card-head" },
-								h(
-									"span",
-									{ className: "gene-card-title" },
-									h("span", { className: "brand-pip" }),
-									"7K 基因环（Genetics Ring）切树模拟器",
-									h("span", { className: "badge" }, `${ringSim.simPicks.length}/${effectiveSlotCap} 槽位`),
-								),
+								{
+									key: r.skill,
+									className: `c7-sk-card ${selRow?.skill === r.skill ? "sel" : ""}`,
+									onClick: () => setInspSkill(r.skill),
+								},
 								h(
 									"div",
-									{ style: { display: "flex", alignItems: "center", gap: "8px" } },
-									h("span", { className: "gene-card-sub" }, "选点 ×1.0 · 左右相邻各 ×0.5"),
-									h("button", { className: "btn btn-xs", onClick: () => setShowRingSim((v) => !v) }, showRingSim ? "收起" : "展开"),
-								),
-							),
-							showRingSim &&
-							h(
-								"div",
-								{ className: "ring-sim-body" },
-								h(
-									"div",
-									{ className: "ring-sim-bar" },
+									{ className: "c7-sk-top" },
 									h(
 										"span",
-										{ style: { fontSize: "11px", color: "var(--fg-3)" } },
-										ringSim.curPicks.length
-											? `当前实装：${ringSim.curPicks.map((s) => SKILL_SHORT[s]?.[0] || s).join(" + ")}`
-											: "当前未读取到实装选点（可自由点击下方技能预演切树）",
+										{ className: "c7-sk-title" },
+										h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}` }),
+										`${en} ${zh}`,
 									),
-									h("span", { className: "spacer" }),
-									h("span", { style: { fontSize: "11px", color: "var(--fg-3)" } }, "模拟槽位"),
+									smartBadge
+										? h("span", { className: `pill ${r.su?.buyNow ? "pill-pass" : "pill-xp"}` }, smartBadge)
+										: adv
+											? h("span", { className: `pill ${adv.cls}` }, adv.tag)
+											: h("span", { className: "stat-mult" }, `×${mult.toFixed(2)}`),
+								),
+								h(
+									"div",
+									{ className: "c7-sk-mid" },
 									h(
-										"div",
-										{ className: "seg" },
-										[1, 2, 3].map((n) =>
-											h(
-												"button",
-												{
-													key: n,
-													className: effectiveSlotCap === n ? "on" : "",
-													onClick: () => {
-														setSimSlotCap(n);
-														setSimPicksState((prev) => {
-															const cur = prev !== null ? prev.slice() : liveRingPicks.slice();
-															return cur.slice(-n);
-														});
-													},
-												},
-												`${n}槽`,
-											),
-										),
+										"span",
+										null,
+										h("span", { className: "c7-sk-lv" }, `Lv.${r.level}`),
+										h("span", { className: "xp-sub", style: { marginLeft: "6px" } }, `P${r.prestige} · U${r.upgrades}`),
 									),
-									!ringSim.sameAsLive &&
-										h(
-											"button",
-											{
-												className: "btn btn-xs",
-												onClick: () => { setSimPicksState(null); setSimSlotCap(0); },
-											},
-											"还原当前实装",
-										),
+									h(
+										"span",
+										{ style: { textAlign: "right" } },
+										h("div", { className: "c7-sk-eta", style: r.needXp <= 0 ? { color: "var(--mint)" } : undefined }, etaTxt),
+										h("div", { className: "xp-sub" }, r.rateH > 0 ? `${fmtXP(r.rateH)}/h` : "0/h"),
+									),
 								),
-								h(
-									"div",
-									{ className: "ring-chip-grid" },
-									ringSim.nodes.map((nd) => {
-										const [en, zh] = SKILL_SHORT[nd.skill] || [nd.skill, ""];
-										const cls = nd.isSimPick ? "is-pick" : nd.simStr > 0 ? "is-adj" : "";
-										const hasDelta = Math.abs(nd.xpDeltaPct) >= 0.05;
-										return h(
-											"button",
-											{
-												key: nd.skill,
-												className: `ring-chip ${cls}`,
-												onClick: () => toggleSimRingPick(nd.skill),
-												title: `${SKILL_LABELS[nd.skill] || nd.skill} · 环序 #${nd.idx + 1} · 当前 ×${nd.curStr.toFixed(1)} → 模拟 ×${nd.simStr.toFixed(1)} · XP倍率 ×${nd.curXpMult.toFixed(2)} → ×${nd.simXpMult.toFixed(2)}`,
-											},
-											h(
-												"div",
-												{ className: "ring-chip-top" },
-												h("span", null, `${nd.idx + 1}. ${en}`),
-												h(
-													"span",
-													{ style: { fontSize: "10px", color: nd.isSimPick ? "#ff8ab7" : nd.simStr > 0 ? "var(--mint)" : "var(--fg-3)" } },
-													nd.simStr > 0 ? `×${nd.simStr.toFixed(1)}` : "×0",
-												),
-											),
-											h(
-												"div",
-												{ className: "ring-chip-sub" },
-												h("span", null, `${zh}${nd.isCurPick ? " · 实" : ""}`),
-												hasDelta
-													? h("span", { className: nd.xpDeltaPct > 0 ? "ring-delta-up" : "ring-delta-dn" }, `${nd.xpDeltaPct > 0 ? "+" : ""}${nd.xpDeltaPct.toFixed(1)}% XP`)
-													: h("span", null, `×${nd.simXpMult.toFixed(2)}`),
-											),
-										);
-									}),
-								),
-								h(
-									"div",
-									{ className: "ring-sim-summary" },
-									ringSim.sameAsLive
-										? h("span", { style: { color: "var(--fg-3)" } }, "点击任意技能芯片即可对比切树后的全局 XP 倍率、Overdrive 增益、Stamina 热身曲线与 Climaxx 基因性价比变化。")
-										: h(
-												React.Fragment,
-												null,
-												h("strong", { style: { color: "var(--fg-1)" } }, "切树影响预演："),
-												ringSim.changedNodes.slice(0, 6).map((nd) =>
-													h(
-														"span",
-														{
-															key: nd.skill,
-															className: `pill ${nd.xpDeltaPct > 0 ? "pill-pass" : nd.xpDeltaPct < 0 ? "pill-fail" : ""}`,
-															title: `环强度 ×${nd.curStr.toFixed(1)} → ×${nd.simStr.toFixed(1)}${Math.abs(nd.ovdDeltaPct) >= 0.5 ? ` · Overdrive ${nd.ovdDeltaPct > 0 ? "+" : ""}${nd.ovdDeltaPct.toFixed(0)}%` : ""}`,
-														},
-														`${SKILL_SHORT[nd.skill]?.[0] || nd.skill} ${nd.xpDeltaPct >= 0 ? "+" : ""}${nd.xpDeltaPct.toFixed(1)}%${Math.abs(nd.ovdDeltaPct) >= 0.5 ? ` (σ${nd.ovdDeltaPct > 0 ? "+" : ""}${nd.ovdDeltaPct.toFixed(0)}%)` : ""}`,
-													),
-												),
-												ringSim.warmImpact.changed &&
-													h(
-														"span",
-														{
-															className: `pill ${ringSim.warmImpact.peakSpanDeltaMin >= 0 ? "pill-pass" : "pill-risk"}`,
-															title: `Stamina 热身基因联动：Peak 有效宽度 ${Math.round(ringSim.warmImpact.curPeakSpan)}m → ${Math.round(ringSim.warmImpact.simPeakSpan)}m · 升温耗时 ${Math.round(ringSim.warmImpact.curWarmMin)}m → ${Math.round(ringSim.warmImpact.simWarmMin)}m`,
-														},
-														`Peak 宽度 ${Math.round(ringSim.warmImpact.curPeakSpan)}m→${Math.round(ringSim.warmImpact.simPeakSpan)}m (${ringSim.warmImpact.peakSpanDeltaMin >= 0 ? "+" : ""}${Math.round(ringSim.warmImpact.peakSpanDeltaMin)}m)`,
-													),
-												ringSim.topSimGene &&
-													h(
-														"span",
-														{ className: "pill pill-xp" },
-														`切后最优可购：${ringSim.topSimGene.gene.name || ringSim.topSimGene.gene.id} (+${ringSim.topSimGene.gain.xpPct.toFixed(2)}% / ${ringSim.topSimGene.gene.price}λ)`,
-													),
-											),
-								),
-							),
-						),
-						h(
-							"div",
-							{ className: "gene-card" },
+								h("div", { className: "c7-sk-track" }, h("div", { className: `c7-sk-fill ${r.canPrest ? "ready" : ""}`, style: { width: `${r.canPrest ? 100 : progPct}%` } })),
+							);
+						}),
+					),
+					// ── Right Tactical Skill Inspector ──
+					h(
+						"aside",
+						{ className: "c7-side" },
+						selRow &&
 							h(
 								"div",
-								{ className: "gene-card-head" },
-								h("span", { className: "gene-card-title" }, "技能树 Climaxx (λ) 攒点与 Overdrive (σ) 转化参考"),
-								h("span", { className: "gene-card-sub" }, "转化公式 floor(100 × σ^0.3) · 免费档里程碑 Lv.0/10/25/50/75/90/100"),
-							),
-							!genesAnalysis.trees.length
-								? h("div", { className: "empty", style: { padding: "20px 16px" } }, h("div", { className: "empty-desc" }, "点击右上角「刷新角色精度」即可拉取各技能树的 Overdrive 与基因转化记录。"))
-								: h(
-										"table",
-										null,
+								{ className: "c7-pod" },
+								h(
+									"div",
+									{ className: "c7-pod-head" },
+									h("span", { className: "c7-pod-title" }, h("span", { className: "brand-pip" }), SKILL_LABELS[selRow.skill] || selRow.skill),
+									h("span", { className: "stat-mult" }, `×${selMult.toFixed(2)} XP`),
+								),
+								h(
+									"div",
+									{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+									h("span", { className: "stat-plain" }, `有效级 ${spEffectiveLevelOf(selRow).toFixed(1)}`),
+									selEt && h("span", { className: `pill ${selEt.cls}` }, selEt.shortLabel),
+								),
+								h(
+									"div",
+									{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+									h("span", { className: "xp-sub" }, `Overdrive: ${(selRow.overdrive || 0).toFixed(1)} σ`),
+									h("span", { className: "xp-sub" }, selRow.needXp > 0 ? `距 Lv.${spSuFmtLv(selRow.goalLv)} 差 ${fmtXP(selRow.needXp)}` : `已达 Lv.${spSuFmtLv(selRow.goalLv)}`),
+								),
+								selRow.su &&
+									h(
+										"div",
+										{ style: { fontSize: "11px", color: "var(--fg-2)", background: "rgba(56, 232, 214, 0.06)", border: "1px solid rgba(56, 232, 214, 0.18)", borderRadius: "6px", padding: "6px 8px", display: "flex", flexDirection: "column", gap: "3px" } },
 										h(
-											"thead",
-											null,
-											h(
-												"tr",
-												null,
-												h("th", null, "技能树"),
-												h("th", { className: "ctr" }, "基因环强度"),
-												h("th", { className: "num" }, "当前 / 下档 λ"),
-												h("th", { className: "num" }, "尚缺 Climaxx"),
-												h("th", { className: "num" }, "当前 Overdrive"),
-												h("th", { className: "num" }, "转化可获 +λ"),
-												h("th", { className: "ctr" }, "下个免费里程碑"),
-											),
+											"div",
+											{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+											h("span", { style: { color: "var(--ice)", fontWeight: 700 } }, `SmartUp · ${smartAlgo === "optimal_routes" ? "最优路线" : "FarmHelper"}`),
+											h("span", { style: { color: selRow.su.buyNow ? "var(--mint)" : "var(--gold)", fontWeight: 700 } }, selRow.su.prestigeReady ? "可转生" : selRow.su.nextStep ? `${selRow.su.buyNow ? "⚡ 立升 " : ""}U${selRow.su.nextStep.upgrade} @ Lv.${spSuFmtLv(selRow.su.nextStep.level)}` : `直冲转生 Lv.${selRow.reqPrestLv}`),
 										),
-										h(
-											"tbody",
-											null,
-											genesAnalysis.trees.map((t) => {
-												const clPct = t.nextCost > 0 && t.climaxx != null ? clamp(Math.round((t.climaxx / t.nextCost) * 100), 0, 100) : null;
-												return h(
-													"tr",
-													{ key: t.skill },
-													h("td", null, h("div", { className: "map-name" }, SKILL_LABELS[t.skill] || t.skill), h("div", { className: "map-ver" }, `Play Lv.${t.playLv}${t.heldTiers != null ? ` · 已点 ${t.heldTiers} 档` : ""}`)),
-													h("td", { className: "ctr" }, h("span", { className: `pill ${t.strength >= 1 ? "pill-pass" : t.strength > 0 ? "pill-xp" : "pill-unk"}` }, t.strength > 0 ? `×${t.strength.toFixed(1)}` : "未覆盖")),
-													h(
-														"td",
-														{ className: "num" },
-														t.nextCost != null ? h("div", null, `${t.climaxx} / ${t.nextCost} λ`) : "-",
-														clPct != null && h("div", { className: "mini-meter" }, h("div", { className: "mini-fill", style: { width: `${clPct}%`, background: clPct >= 100 ? "var(--mint)" : "var(--gold)" } })),
-													),
-													h("td", { className: "num xp-main" }, t.shortfall != null ? (t.shortfall === 0 ? h("span", { className: "mint-main" }, "已够") : `-${t.shortfall} λ`) : "-"),
-													h("td", { className: "num" }, t.overdrive > 0 ? h("span", { className: "pill pill-ovd" }, `${t.overdrive.toFixed(1)} σ`) : "0 σ"),
-													h("td", { className: "num mint-main" }, t.potentialGainClimaxx > 0 ? `+${t.potentialGainClimaxx} λ` : "0"),
-													h("td", { className: "ctr" }, h("span", { className: "pill" }, t.nextMilestone != null ? `Play Lv.${t.nextMilestone}` : "已全领")),
-												);
-											}),
+										selRow.su.plan?.length > 1 &&
+											h("div", { className: "xp-sub", style: { lineHeight: 1.4 } }, `后续: ${selRow.su.plan.slice(1, 5).map((p) => `U${p.upgrade}@${spSuFmtLv(p.level)}`).join(" → ")}${selRow.su.plan.length > 5 ? " …" : ""}`),
+									),
+								selRow.etaSub && h("div", { className: "xp-sub" }, selRow.etaSub),
+								selAdv && h("div", { style: { fontSize: "11.5px", color: "var(--fg-2)", lineHeight: 1.5, paddingTop: "6px", borderTop: "1px solid var(--line)" } }, selAdv.tip),
+								onFocusSkillPlanner &&
+									h(
+										"button",
+										{
+											className: "btn btn-primary",
+											style: { width: "100%", justifyContent: "center", marginTop: "4px" },
+											onClick: () => onFocusSkillPlanner(selRow.skill),
+										},
+										`生成 ${SKILL_SHORT[selRow.skill]?.[0] || selRow.skill} 专属编排`,
+									),
+							),
+						accDiag?.text &&
+							h(
+								"div",
+								{ className: "c7-pod" },
+								h("div", { className: "c7-pod-head" }, h("span", { className: "c7-pod-title" }, "7K 准度瓶颈诊断")),
+								h("div", { style: { fontSize: "11.5px", color: "var(--fg-2)", lineHeight: 1.5 } }, accDiag.text),
+							),
+						syncErr && h("div", { className: "status-err", style: { fontSize: "11px" } }, syncErr),
+					),
+			  )
+			: (() => {
+					const q = treeQuery.trim().toLowerCase();
+					const allTagOpts = ["all", "准度", "热身控温", "防暴死", "防断连", "防漂移", "挂机XP", "LN", "交互", "高速", "耐力", "纵连", "读谱", "SV", "记谱"];
+					const searchingAll = Boolean(q) || treeTag !== "all";
+					const curTrees = searchingAll ? ringOrder : [treeSkill];
+					const rows = [];
+					for (const sk of curTrees) {
+						const ndSim = ringSim.nodes.find((n) => n.skill === sk);
+						const str = simRingMode ? (ndSim?.simStr ?? 0) : spGetGeneStrength(activeGenetics, sk);
+						const list = SP_7K_GENETICS_CATALOG[sk] || [];
+						const byId = new Map(list.map((x) => [x.id, x]));
+						for (const nd of list) {
+							if (treeTag !== "all" && nd.tag !== treeTag) continue;
+							if (q) {
+								const hay = `${nd.id} ${nd.name} ${nd.zh} ${nd.tag} ${nd.desc} ${sk} ${SKILL_LABELS[sk] || ""}`.toLowerCase();
+								if (!hay.includes(q)) continue;
+							}
+							const lv = Number(heldGeneMap.get(nd.id) || 0);
+							const pNode = nd.p ? byId.get(nd.p) : null;
+							rows.push({ sk, str, nd, lv, pLabel: pNode ? pNode.zh : (nd.base ? "基础" : "根") });
+						}
+					}
+					const activeTreeSummary = genesAnalysis.trees.find((t) => t.skill === treeSkill);
+					return h(
+						"div",
+						{ className: "c7-astro-layout" },
+						// ── Left: Real Circular 10-Node SVG 7K Gene Astrolabe ──
+						h(
+							"div",
+							{ className: "c7-astro-pane" },
+							h(
+								"div",
+								{ className: "ctrl-row", style: { width: "100%", justifyContent: "space-between" } },
+								h("span", { className: "c7-pod-title" }, h("span", { className: "brand-pip" }), "7K 基因星盘"),
+								h(
+									"button",
+									{
+										className: `btn btn-xs ${simRingMode ? "btn-active" : ""}`,
+										onClick: () => {
+											setSimRingMode((v) => !v);
+											if (simRingMode) { setSimPicksState(null); setSimSlotCap(0); }
+										},
+									},
+									simRingMode ? "退出切树预演" : "切树预演",
+								),
+							),
+							renderAstrolabeSvg(),
+							simRingMode &&
+								h(
+									"div",
+									{ className: "c7-pod", style: { width: "100%" } },
+									h(
+										"div",
+										{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+										h("span", { className: "xp-sub" }, "点击星盘节点切换主位"),
+										h("div", { className: "seg" }, [1, 2, 3].map((n) => h("button", { key: n, className: effectiveSlotCap === n ? "on" : "", onClick: () => setSimSlotCap(n) }, `${n}槽`))),
+									),
+									ringSim.nodes.filter((n) => Math.abs(n.xpDeltaPct) >= 0.1).slice(0, 4).map((n) =>
+										h("div", { key: n.skill, className: "ctrl-row", style: { justifyContent: "space-between", fontSize: "11px" } },
+											h("span", null, SKILL_SHORT[n.skill]?.[0] || n.skill),
+											h("span", { style: { color: n.xpDeltaPct > 0 ? "var(--mint)" : "var(--danger)", fontWeight: 700 } }, `${n.xpDeltaPct > 0 ? "+" : ""}${n.xpDeltaPct.toFixed(1)}% XP`),
 										),
 									),
+								),
+							activeTreeSummary &&
+								h(
+									"div",
+									{ className: "c7-pod", style: { width: "100%" } },
+									h(
+										"div",
+										{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+										h("span", { className: "c7-pod-title" }, `${SKILL_SHORT[treeSkill]?.[0] || treeSkill} 树储量`),
+										activeTreeSummary.climaxx != null && h("span", { className: "stat-mult" }, `${activeTreeSummary.climaxx} / ${activeTreeSummary.nextCost} λ`),
+									),
+									h(
+										"div",
+										{ className: "ctrl-row", style: { justifyContent: "space-between" } },
+										h("span", { className: "xp-sub" }, `Overdrive: ${(activeTreeSummary.overdrive || 0).toFixed(1)} σ`),
+										activeTreeSummary.potentialGainClimaxx > 0 && h("span", { style: { color: "var(--mint)", fontSize: "11px", fontWeight: 700 } }, `可转 +${activeTreeSummary.potentialGainClimaxx} λ`),
+									),
+								),
+							genesAnalysis.affordable.length > 0 &&
+								h(
+									"div",
+									{ className: "c7-pod", style: { width: "100%" } },
+									h("div", { className: "c7-pod-head" }, h("span", { className: "c7-pod-title" }, `当前可购最优 ROI (${genesAnalysis.affordable.length})`)),
+									genesAnalysis.affordable.slice(0, 3).map(({ gene, gain }) =>
+										h("div", { key: `${gene.skill}-${gene.id}`, className: "ctrl-row", style: { justifyContent: "space-between", fontSize: "11.5px" } },
+											h("span", null, gene.name || gene.id),
+											h("span", { className: "stat-mult" }, `${gene.price}λ${gain ? ` · +${gain.xpPct.toFixed(1)}%` : ""}`),
+										),
+									),
+								),
 						),
-					),
-		),
+						// ── Right: Clean 4/5-Col 115-Gene Tree Browser ──
+						h(
+							"div",
+							{ className: "c7-main" },
+							h(
+								"div",
+								{ className: "ctrl-bar" },
+								h(
+									"div",
+									{ className: "ctrl-row" },
+									h("input", {
+										className: "inp",
+										style: { width: "200px" },
+										type: "text",
+										value: treeQuery,
+										onMouseDown: grabFocus,
+										onChange: (e) => setTreeQuery(e.target.value),
+										placeholder: "搜基因 / 作用（如 热身、LN、断连）",
+									}),
+									(treeQuery || treeTag !== "all") &&
+										h("button", { className: "btn btn-xs", onClick: () => { setTreeQuery(""); setTreeTag("all"); } }, "重置"),
+									h("span", { className: "spacer" }),
+									h("span", { className: "xp-sub" }, searchingAll ? `跨树命中 ${rows.length} 项` : `${SKILL_LABELS[treeSkill] || treeSkill} (${rows.length} 节点)`),
+								),
+								h(
+									"div",
+									{ className: "ctrl-row", style: { gap: "4px" } },
+									allTagOpts.map((tg) =>
+										h("button", {
+											key: tg,
+											className: `btn btn-xs ${treeTag === tg ? "btn-active" : ""}`,
+											style: { padding: "2px 7px", fontSize: "10.5px" },
+											onClick: () => setTreeTag(tg),
+										}, tg === "all" ? "全部" : tg),
+									),
+								),
+							),
+							h(
+								"div",
+								{ className: "table-wrap" },
+								h(
+									"table",
+									null,
+									h(
+										"thead",
+										null,
+										h(
+											"tr",
+											null,
+											searchingAll && h("th", null, "树"),
+											h("th", null, "基因点"),
+											h("th", { className: "ctr" }, "前置"),
+											h("th", { className: "ctr" }, "档位"),
+											h("th", null, "实际作用与数值换算"),
+										),
+									),
+									h(
+										"tbody",
+										null,
+										rows.map(({ sk, str, nd, lv, pLabel }) =>
+											h(
+												"tr",
+												{ key: `${sk}:${nd.id}` },
+												searchingAll && h("td", { className: "xp-sub" }, SKILL_SHORT[sk]?.[0] || sk),
+												h(
+													"td",
+													null,
+													h("div", { className: "map-name" }, nd.zh, lv > 0 && h("span", { className: "pill pill-pass", style: { marginLeft: "6px" } }, "已激活")),
+													h("div", { className: "map-ver" }, `${nd.name} · ${nd.tag}`),
+												),
+												h("td", { className: "ctr xp-sub" }, pLabel),
+												h("td", { className: "ctr stat-plain" }, `${lv}/${nd.max}`),
+												h("td", { style: { fontSize: "12px", color: lv > 0 ? "var(--fg-1)" : "var(--fg-2)" } }, spRenderGeneDesc(nd, lv, str)),
+											),
+										),
+									),
+								),
+							),
+						),
+					);
+				})(),
 	);
 }
-
 // ─── Read-Only Live Canvas Judgement Reader & Floating HUD Engine ───────────
 let liveScoreTrack = null; // { canvas, ref, lookedAt }
 
@@ -11832,16 +11838,13 @@ function spResolveLiveManiaEffSr(bid, baseSr, rate, modsStr, ppData) {
 	const key = `${Number(bid || 0)}|${r}|${cleanMods}`;
 	const exactSr = ppData?.exactSrByCombo?.get?.(key);
 	if (exactSr > 0) return exactSr;
-	// Pure Mania clockRate SR (NO fake HR 1.08x or EZ 0.82x SR distortion — rosu-pp Mania HR=1.0x SR, EZ applies 0.5x PP directly!)
-	const rawRateSr = Number(baseSr || 0) * Math.pow(clamp(r, 0.5, 2.0), 0.85);
-	if (!(rawRateSr > 0)) return 0;
-	const kCal = cleanMods.includes("HR")
-		? Number(ppData?.calib?.kHR || 1)
-		: cleanMods.includes("EZ")
-			? Number(ppData?.calib?.kEZ || 1)
-			: Number(ppData?.calib?.kNM || 1);
-	const srCal = Math.pow(clamp(kCal, 0.55, 1.6), 1 / 2.2);
-	return Math.max(0.2, rawRateSr * srCal);
+	// Rate- and LN-aware Mania clockRate SR (rosu-pp Mania HR=1.0x SR, EZ applies 0.5x PP directly; NO double kNM penalty!)
+	const chart = bid ? chartCache.get(Number(bid)) : null;
+	const meta = bid ? metaCache.get(Number(bid)) : null;
+	const lnRatio = Number(chart?.lnRatio ?? meta?.lnRatio ?? 0);
+	const rateExp = lnRatio >= 0.30 ? 0.86 : 0.94;
+	const rawRateSr = Number(baseSr || 0) * Math.pow(clamp(r, 0.5, 2.0), rateExp);
+	return rawRateSr > 0 ? Math.max(0.2, rawRateSr) : 0;
 }
 
 function calcLiveManiaPp(effStars, counts, objects, modsStr = "") {
@@ -11849,6 +11852,7 @@ function calcLiveManiaPp(effStars, counts, objects, modsStr = "") {
 	let total = 0;
 	for (const name of HUD_JUDGEMENTS) total += Math.max(0, Number(counts[name] || 0));
 	if (total <= 0) return null;
+	// Exact rosu-pp Mania classic (lazer: false) custom_accuracy: 320*(DIVINE+MARV) + 300*PERF + 200*GREAT + 100*GOOD + 50*BAD
 	const earned = 320 * ((counts.DIVINE || 0) + (counts.MARVELOUS || 0))
 		+ 300 * (counts.PERFECT || 0)
 		+ 200 * (counts.GREAT || 0)
@@ -11856,7 +11860,7 @@ function calcLiveManiaPp(effStars, counts, objects, modsStr = "") {
 		+ 50 * (counts.BAD || 0);
 	const acc01 = earned / (320 * total);
 	const cleanMods = normalizeMods(modsStr || "", false);
-	const mul = 8 * (cleanMods.includes("NF") ? 0.75 : 1) * (cleanMods.includes("EZ") ? 0.5 : 1);
+	const mul = 8.0 * (cleanMods.includes("NF") ? 0.75 : 1) * (cleanMods.includes("EZ") ? 0.5 : 1);
 	const notes = Math.max(total, Number(objects || 0));
 	const val = mul * Math.pow(Math.max(Number(effStars) - 0.15, 0.05), 2.2) * Math.max(0, 5 * acc01 - 4) * (1 + 0.1 * Math.min(1, notes / 1500));
 	return Number.isFinite(val) ? val : null;
@@ -12291,6 +12295,10 @@ function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpda
 	const [positions, setPositions] = React.useState(() => loadHudPositions());
 	const [collapsedMap, setCollapsedMap] = React.useState(() => loadHudCollapsed());
 	const cardRefs = React.useRef({});
+	const hudRef = React.useRef(null);
+	const dragRef = React.useRef(null);
+	const [dragPos, setDragPos] = React.useState(null);
+	const [snappedEdge, setSnappedEdge] = React.useState(false);
 	const [vpSize, setVpSize] = React.useState(() => ({
 		w: typeof window !== "undefined" ? (window.innerWidth || 1280) : 1280,
 		h: typeof window !== "undefined" ? (window.innerHeight || 720) : 720,
@@ -12611,214 +12619,191 @@ function HudOverlayStack({ data, host, liveWarmup, refreshCfg, hudPosVer, onUpda
 	const tpSegActiveCls = tpStage?.id === "cold" ? "active-cold" : tpStage?.id === "warming" ? "active-warm" : tpStage?.id === "peak" ? "active-peak" : tpStage?.id === "pushing" ? "active-push" : "active-fat";
 	const tpSegIdx = tpStage?.id === "cold" ? 0 : tpStage?.id === "warming" ? 1 : tpStage?.id === "peak" ? 2 : 3;
 
+	const stripPos = positions.nowPlaying || positions.judgements || { x: Math.max(16, vpSize.w - 420), y: 16 };
+	const activeStripPos = dragPos || stripPos;
+	const stripExpanded = !Boolean(collapsedMap.nowPlaying);
+	const locked = Boolean(refreshCfg?.hudLocked);
+	const op = clamp(Number(refreshCfg?.hudOpacity ?? 95), 35, 100) / 100;
+
+	const computeStripClamped = (rawX, rawY, w, h) => {
+		const pad = 8;
+		const effW = Math.max(140, Math.round(w || 340));
+		const effH = Math.max(34, Math.round(h || 36));
+		const maxX = Math.max(pad, vpSize.w - effW - pad);
+		const maxY = Math.max(pad, vpSize.h - effH - pad);
+		let nx = clamp(Math.round(rawX), pad, maxX);
+		let ny = clamp(Math.round(rawY), pad, maxY);
+		let snapped = false;
+		if (snapEnabled) {
+			const thr = 20;
+			if (nx - pad <= thr) { nx = pad; snapped = true; }
+			else if (maxX - nx <= thr) { nx = maxX; snapped = true; }
+			if (ny - pad <= thr) { ny = pad; snapped = true; }
+			else if (maxY - ny <= thr) { ny = maxY; snapped = true; }
+		}
+		return { x: nx, y: ny, snapped };
+	};
+
+	const onStripDown = (e) => {
+		if (locked || e.button !== 0 || e.target.closest("button")) return;
+		e.stopPropagation();
+		e.preventDefault();
+		try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+		const rect = hudRef.current?.getBoundingClientRect?.();
+		const w = rect?.width || 340;
+		const h = rect?.height || 36;
+		dragRef.current = {
+			pointerId: e.pointerId,
+			startX: e.clientX,
+			startY: e.clientY,
+			origX: stripPos.x,
+			origY: stripPos.y,
+			w,
+			h,
+			moved: false,
+			lastPos: null,
+		};
+		setDragPos({ x: stripPos.x, y: stripPos.y });
+		setSnappedEdge(false);
+	};
+
+	const onStripMove = (e) => {
+		const d = dragRef.current;
+		if (!d || d.pointerId !== e.pointerId) return;
+		e.stopPropagation();
+		const dx = e.clientX - d.startX;
+		const dy = e.clientY - d.startY;
+		if (!d.moved && Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+		const res = computeStripClamped(d.origX + dx, d.origY + dy, d.w, d.h);
+		d.moved = true;
+		d.lastPos = { x: res.x, y: res.y };
+		setDragPos(d.lastPos);
+		setSnappedEdge(res.snapped);
+	};
+
+	const finishStripDrag = (e) => {
+		const d = dragRef.current;
+		if (!d) return;
+		dragRef.current = null;
+		try {
+			if (e?.currentTarget?.hasPointerCapture?.(d.pointerId)) {
+				e.currentTarget.releasePointerCapture(d.pointerId);
+			}
+		} catch { /* ignore */ }
+		if (d.moved && d.lastPos) {
+			handleMoveEnd("nowPlaying", d.lastPos);
+		}
+		setDragPos(null);
+		setSnappedEdge(false);
+	};
+
+	const wuPct = thermalPaceData ? thermalPaceData.barPct : Math.round(((liveWarmup?.bar ?? data?.warmup?.bar) ?? 0.5) * 100);
+	const wuWord = (tpStage?.label || "Peak").split(" ")[0];
+	const wuCol = tpStage?.id === "peak" ? "var(--gold)" : tpStage?.id === "cold" ? "var(--cyan)" : tpStage?.id === "fatigued" ? "var(--danger)" : "var(--ice)";
+
 	return h(
-		React.Fragment,
-		null,
-		showJ &&
+		"div",
+		{
+			ref: hudRef,
+			className: `c7-hud ${dragPos ? "dragging" : ""} ${snappedEdge ? "snapped" : ""}`,
+			style: {
+				left: `${clamp(activeStripPos.x, 8, Math.max(16, vpSize.w - 180))}px`,
+				top: `${clamp(activeStripPos.y, 8, Math.max(16, vpSize.h - 42))}px`,
+				opacity: op,
+				transform: `scale(${sc})`,
+			},
+		},
+		h(
+			"div",
+			{
+				className: `c7-hud-bar ${locked ? "locked" : ""}`,
+				onPointerDown: onStripDown,
+				onPointerMove: onStripMove,
+				onPointerUp: finishStripDrag,
+				onPointerCancel: finishStripDrag,
+				onLostPointerCapture: finishStripDrag,
+				onDoubleClick: () => handleToggleCollapse("nowPlaying"),
+				title: "CHRONO-7 遥测条 · 拖拽移动（靠边自动磁吸），双击或点右侧箭头展开明细",
+			},
+			h(Brand7Key, null),
+			showNP && h("span", { style: { color: nowPlaySnap?.active ? "var(--ice)" : "var(--fg-3)", fontWeight: 800 } }, nowPlaySnap?.active ? fmtTime(nowPlaySnap.leftSec) : "IDLE"),
+			showTP && h(React.Fragment, null, h("span", { className: "c7-hud-sep" }), h("span", { style: { color: wuCol, fontWeight: 750 } }, `${wuPct}% ${wuWord}`)),
+			showJ && judgeData && h(
+				React.Fragment,
+				null,
+				h("span", { className: "c7-hud-sep" }),
+				h("span", null, `${judgeData.accuracy != null ? `${judgeData.accuracy.toFixed(2)}%` : "--%"}${resolvedJudgePp != null ? ` · ${Math.round(resolvedJudgePp)}pp` : ""}`),
+			),
+			showNL && firstNl && h(
+				React.Fragment,
+				null,
+				h("span", { className: "c7-hud-sep" }),
+				h("span", { style: { color: "var(--mint)" } }, `${firstNl.label} ${firstNl.text}`),
+			),
 			h(
-				HudCard,
+				"button",
 				{
-					...sharedCardProps,
-					id: "judgements",
-					cardRef: bindCardRef("judgements"),
-					title: judgeData?.live ? "JUDGEMENTS · LIVE" : "JUDGEMENTS",
-					liveDot: Boolean(judgeData?.live),
-					pos: positions.judgements,
-					collapsed: Boolean(collapsedMap.judgements),
-					miniSummary: miniJudge,
-					onClose: () => onUpdateRefreshCfg?.({ hudJudgements: false }),
+					className: "btn-ghost",
+					style: { padding: "2px 5px", marginLeft: "2px", fontSize: "11px" },
+					onClick: () => handleToggleCollapse("nowPlaying"),
+					title: stripExpanded ? "收起遥测抽屉" : "展开三格遥测明细",
 				},
-				!judgeData
-					? h("div", { className: "hud-sub" }, "等待进入游玩界面或同步上局战绩...")
-					: h(
-							React.Fragment,
-							null,
-							h(
-								"div",
-								{ className: "hud-sub", title: judgeData.title },
-								`${judgeData.live ? "Live" : "Last map"} · ${judgeData.title}`,
-							),
-							judgeRows.length > 0
-								? h(
-										"div",
-										{ className: "hud-jlist" },
-										judgeRows.map((name) => {
-											const cnt = judgeData.counts[name] || 0;
-											const sharePct = totalJudgeNotes > 0 ? clamp((cnt / totalJudgeNotes) * 100, 0, 100) : 0;
-											return h(
-												"div",
-												{ key: name, className: "hud-jitem" },
-												cnt > 0 && h("span", { className: "hud-jbar", style: { width: `${sharePct.toFixed(1)}%`, background: HUD_JUDGE_COLORS[name] } }),
-												h("span", { className: "hud-jname", style: { color: HUD_JUDGE_COLORS[name] } }, name),
-												h("span", { className: "hud-jval", style: name === "MISS" && cnt > 0 ? { color: HUD_JUDGE_COLORS.MISS } : undefined }, fmtCompactInt(cnt)),
-											);
-										}),
-									)
-								: h(
-										"div",
-										{ className: "hud-sub" },
-										`MISS ${fmtCompactInt(judgeData.counts?.MISS || 0)} · 进入游玩页或联网后显示全判定分布`,
+				stripExpanded ? "▴" : "▾",
+			),
+		),
+		stripExpanded &&
+			h(
+				"div",
+				{
+					className: "c7-hud-drawer",
+					style: (() => {
+						const cols = (showJ ? 1 : 0) + ((showNP || showTP) ? 1 : 0) + (showNL ? 1 : 0);
+						if (cols <= 1) return { width: "188px", minWidth: "176px", gridTemplateColumns: "1fr" };
+						if (cols === 2) return { minWidth: "300px", gridTemplateColumns: "1fr 1fr" };
+						return { minWidth: "420px", gridTemplateColumns: "repeat(3, minmax(128px, 1fr))" };
+					})(),
+				},
+				showJ &&
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: "3px" } },
+						h("div", { className: "xp-sub", style: { fontWeight: 700, color: "var(--ice)" } }, judgeData?.live ? "实时判定" : "上局判定"),
+						judgeRows.length > 0
+							? judgeRows.map((name) =>
+									h("div", { key: name, style: { display: "flex", justifyContent: "space-between", fontFamily: "var(--mono)" } },
+										h("span", { style: { color: HUD_JUDGE_COLORS[name], fontSize: "10.5px", fontWeight: 700 } }, name.slice(0, 4)),
+										h("span", null, fmtCompactInt(judgeData.counts[name] || 0)),
 									),
-							h("div", { className: "hud-divider" }),
-							h(
-								"div",
-								{ className: "hud-foot-row" },
-								h(
-									"span",
-									null,
-									`${judgeData.accuracy != null ? `${judgeData.accuracy.toFixed(2)}%` : "--%"}${judgeData.maxCombo > 0 ? ` · max ${fmtCompactInt(judgeData.maxCombo)}x` : ""}`,
-								),
-								refreshCfg?.hudShowMapa && mapaText && h("span", { style: { color: "#ffe88a", fontSize: "10.5px", fontWeight: 700 }, title: "黄彩比 (MARVELOUS : PERFECT)" }, `MA ${mapaText}`),
-							),
-							h(
-								"div",
-								{ className: "hud-foot-row" },
-								h(
-									"span",
-									{ style: { color: "var(--fg-1)", fontWeight: 700 } },
-									resolvedJudgePp != null
-										? `${Math.round(resolvedJudgePp).toLocaleString()}pp${judgeData.live && Number.isFinite(judgeData.fcPp) && judgeData.fcPp > resolvedJudgePp + 1 ? ` · FC ${Math.round(judgeData.fcPp).toLocaleString()}` : ""}`
-										: "--pp",
-								),
-								h("span", { style: { color: "var(--fg-3)", fontSize: "10.5px" } }, `${Number(judgeData.rate || 1).toFixed(2)}x ${judgeData.mods || "NM"}`),
-							),
-						),
-			),
-		showNP &&
-			h(
-				HudCard,
-				{
-					...sharedCardProps,
-					id: "nowPlaying",
-					cardRef: bindCardRef("nowPlaying"),
-					title: "NOW PLAYING",
-					liveDot: Boolean(nowPlaySnap?.active),
-					pos: positions.nowPlaying,
-					collapsed: Boolean(collapsedMap.nowPlaying),
-					miniSummary: miniNowPlay,
-					onClose: () => onUpdateRefreshCfg?.({ hudNowPlaying: false }),
-				},
-				nowPlaySnap?.active
-					? h(
-							React.Fragment,
-							null,
-							h("div", { className: "hud-np-song", title: `${nowPlaySnap.title}${nowPlaySnap.version ? ` [${nowPlaySnap.version}]` : ""}` }, `${nowPlaySnap.title}${nowPlaySnap.version ? ` [${nowPlaySnap.version}]` : ""}`),
-							h("div", { className: "hud-pbar" }, h("div", { className: "hud-pfill", style: { width: `${nowPlaySnap.pct.toFixed(1)}%` } })),
-							h(
-								"div",
-								{ className: "hud-foot-row" },
-								h("span", { style: { color: "var(--fg-1)", fontWeight: 700 } }, `${fmtTime(nowPlaySnap.leftSec)} left`),
-								h(
-									"span",
-									{ style: { display: "inline-flex", alignItems: "center", gap: "5px" } },
-									h("span", { style: { fontSize: "10.5px", color: "var(--fg-3)" } }, `${nowPlaySnap.rate.toFixed(2)}x${nowPlaySnap.mods ? ` ${nowPlaySnap.mods}` : ""}${nowPlaySnap.sr > 0 ? ` · ★${nowPlaySnap.sr.toFixed(2)}` : ""}`),
-									nowPlaySnap.pred &&
-										h(
-											"span",
-											{
-												style: {
-													fontSize: "10px", fontWeight: 800, padding: "0 4px", borderRadius: "3px",
-													color: nowPlaySnap.pred.status === "fail" ? "#ff7a90" : "#2dd4a0",
-													background: nowPlaySnap.pred.status === "fail" ? "rgb(248 113 113 / 16%)" : "rgb(45 212 160 / 16%)",
-												},
-											},
-											nowPlaySnap.pred.status === "fail" ? "FAIL" : "PASS",
-										),
-								),
-							),
-						)
-					: h(
-							React.Fragment,
-							null,
-							h("div", { className: "hud-sub" }, data?.latestPlay ? `上局：${data.latestPlay.title}` : "当前空闲，等待开始下一曲..."),
-							h("div", { className: "hud-pbar" }, h("div", { className: "hud-pfill", style: { width: "0%" } })),
-							h("div", { className: "hud-foot-row" }, h("span", null, "Idle"), h("span", { style: { color: "var(--fg-3)", fontSize: "10.5px" } }, "等待排程")),
-						),
-			),
-		showNL &&
-			h(
-				HudCard,
-				{
-					...sharedCardProps,
-					id: "nextLevel",
-					cardRef: bindCardRef("nextLevel"),
-					title: refreshCfg?.hudNextMode === "prestige" ? "NEXT PRESTIGE" : "NEXT LEVEL",
-					liveDot: false,
-					pos: positions.nextLevel,
-					collapsed: Boolean(collapsedMap.nextLevel),
-					miniSummary: miniNextLv,
-					onClose: () => onUpdateRefreshCfg?.({ hudNextLevel: false }),
-				},
-				!nextLevelData.items.length
-					? h("div", { className: "hud-sub" }, nextLevelData.sourceNote || "当前队列暂无有效技能产出")
-					: h(
-							React.Fragment,
-							null,
-							h(
-								"div",
-								{ className: "hud-nl-list" },
-								nextLevelData.items.map((it) =>
-									h(
-										"div",
-										{ key: it.skill, className: "hud-nl-row", title: `${SKILL_LABELS[it.skill] || it.label} · Lv.${it.level} → Lv.${it.goalLv}` },
-										h("span", { className: "hud-nl-sk" }, it.label),
-										h("span", { className: "hud-nl-lv" }, `Lv ${it.level}`),
-										h("span", { className: `hud-nl-eta${it.isReady ? " is-ready" : ""}${it.isThisMap ? " is-this-map" : ""}` }, it.text),
+							  )
+							: h("div", { className: "xp-sub" }, "等待游玩数据"),
+						mapaText && h("div", { className: "xp-sub" }, `彩黄比 ${mapaText}`),
+					),
+				(showNP || showTP) &&
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: "4px", minWidth: 0 } },
+						h("div", { className: "xp-sub", style: { fontWeight: 700, color: "var(--gold)" } }, "曲目与温区"),
+						h("div", { style: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", fontWeight: 700 } }, nowPlaySnap?.active ? nowPlaySnap.title : (data?.latestPlay?.title || "空闲待命")),
+						thermalPaceData && h("div", { className: "xp-sub" }, `物理XP保留 ${thermalPaceData.xpKeptPct}% · ${thermalPaceData.peakValue}`),
+						thermalPaceData && h("div", { className: "xp-sub" }, `疲劳预期: ${thermalPaceData.fatigueValue}`),
+					),
+				showNL &&
+					h(
+						"div",
+						{ style: { display: "flex", flexDirection: "column", gap: "3px" } },
+						h("div", { className: "xp-sub", style: { fontWeight: 700, color: "var(--mint)" } }, refreshCfg?.hudNextMode === "prestige" ? "最近转生" : "最近升级"),
+						nextLevelData.items.length
+							? nextLevelData.items.map((it) =>
+									h("div", { key: it.skill, style: { display: "flex", justifyContent: "space-between", gap: "6px", fontFamily: "var(--mono)" } },
+										h("span", null, `${it.label} L${it.level}`),
+										h("span", { style: { color: "var(--ice)", fontWeight: 700 } }, it.text),
 									),
-								),
-							),
-							h("div", { className: "hud-nl-note" }, nextLevelData.sourceNote),
-						),
-			),
-		showTP && thermalPaceData &&
-			h(
-				HudCard,
-				{
-					...sharedCardProps,
-					id: "thermalPace",
-					cardRef: bindCardRef("thermalPace"),
-					title: "THERMAL PACE",
-					liveDot: thermalPaceData.hasLiveWu,
-					pos: positions.thermalPace,
-					collapsed: Boolean(collapsedMap.thermalPace),
-					miniSummary: miniThermal,
-					onClose: () => onUpdateRefreshCfg?.({ hudThermalPace: false }),
-				},
-				h(
-					"div",
-					{ className: "hud-foot-row" },
-					h("span", { style: { fontWeight: 700, color: tpStage?.id === "peak" ? "var(--mint)" : tpStage?.id === "fatigued" ? "#ff7a90" : tpStage?.id === "cold" ? "#60a5fa" : "var(--gold)" } }, tpStage?.label?.split(" ")[0] || "Peak"),
-					h("span", { style: { color: "var(--fg-1)", fontWeight: 700 } }, `${thermalPaceData.barPct}% of the bar`),
-				),
-				h(
-					"div",
-					{ className: "hud-tp-segs", title: `当前热身条 ${thermalPaceData.barPct}% · ${thermalPaceData.sourceNote}` },
-					[0, 1, 2, 3].map((i) => h("span", { key: i, className: `hud-tp-seg${i === tpSegIdx ? ` ${tpSegActiveCls}` : ""}` })),
-					h("span", { className: "hud-tp-needle", style: { left: `${clamp(thermalPaceData.barPct, 2, 98)}%` } }),
-				),
-				h("div", { className: "hud-divider" }),
-				h(
-					"div",
-					{ className: "hud-foot-row" },
-					h("span", { style: { color: "var(--fg-3)" } }, "XP kept"),
-					h("span", { style: { color: thermalPaceData.xpKeptPct < 95 ? "#ff7a90" : "var(--mint)", fontWeight: 800 } }, `${thermalPaceData.xpKeptPct}%`),
-				),
-				h(
-					"div",
-					{ className: "hud-foot-row" },
-					h("span", { style: { color: "var(--fg-3)" } }, thermalPaceData.peakLabel),
-					h("span", { style: { color: "var(--fg-1)", fontWeight: 700 } }, thermalPaceData.peakValue),
-				),
-				h(
-					"div",
-					{ className: "hud-foot-row" },
-					h("span", { style: { color: "var(--fg-3)" } }, "Fatigued from"),
-					h("span", { style: { color: thermalPaceData.fatigueValue === "Not at this pace" ? "var(--mint)" : "#ff8ab7", fontWeight: 700 } }, thermalPaceData.fatigueValue),
-				),
+							  )
+							: h("div", { className: "xp-sub" }, "队列无产出"),
+					),
 			),
 	);
 }
-
 // ─── Dedicated Settings & Preferences Center Tab ────────────────────────────
 function SettingsTab({ refreshCfg, chartStats, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onOpenGuide }) {
 	const [confirmReset, setConfirmReset] = React.useState(false);
@@ -12965,7 +12950,7 @@ function SettingsTab({ refreshCfg, chartStats, onUpdateRefreshCfg, onRebuildChar
 					h(
 						"div",
 						{ className: "setting-item" },
-						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "NOW PLAYING（曲目进度悬浮卡）"), h("span", { className: "setting-desc" }, "实时显示当前曲目名、玫红进度条、剩余倒计时、倍速/Mods 与星数")),
+						h("div", { className: "setting-info" }, h("span", { className: "setting-title" }, "NOW PLAYING（曲目进度悬浮卡）"), h("span", { className: "setting-desc" }, "实时显示当前曲目名、冰青进度条、剩余倒计时、倍速/Mods 与星数")),
 						renderSwitch(Boolean(refreshCfg.hudNowPlaying), () => onUpdateRefreshCfg({ hudNowPlaying: !refreshCfg.hudNowPlaying })),
 					),
 					h(
@@ -13304,59 +13289,65 @@ function SettingsTab({ refreshCfg, chartStats, onUpdateRefreshCfg, onRebuildChar
 	);
 }
 
+function mapLegacyTabToDeck(tabId) {
+	if (tabId === "passcheck" || tabId === "planner" || tabId === "autopilot") return { deck: "autopilot", sub: tabId === "passcheck" ? "check" : "plan" };
+	if (tabId === "skills" || tabId === "progression") return { deck: "progression", sub: "eta" };
+	if (tabId === "bppush" || tabId === "top10" || tabId === "newmaps" || tabId === "radar") {
+		return { deck: "radar", sub: tabId === "top10" ? "top10" : tabId === "newmaps" ? "newmaps" : "bppush" };
+	}
+	if (tabId === "share" || tabId === "offline" || tabId === "settings" || tabId === "vault") {
+		return { deck: "vault", sub: tabId === "offline" ? "offline" : tabId === "settings" ? "settings" : "share" };
+	}
+	return { deck: "autopilot", sub: "plan" };
+}
+
 function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersion, chartStats, offlineHistory, initialTab, onUpdateRefreshCfg, onRebuildCharts, onClearCharts, onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onProfileSynced, onRefresh, onPlaylistsChanged, onScanMaps, onPreviewPopup, onClearHistory, onNotifyAction, onOpenGuide, onClose }) {
 	const skills = data?.skills || SKILLS_7K;
-	const [tab, setTab] = React.useState(initialTab || "planner");
+	const initRoute = mapLegacyTabToDeck(initialTab || "planner");
+	const [deck, setDeck] = React.useState(initRoute.deck); // autopilot | progression | radar | vault
+	const [radarSub, setRadarSub] = React.useState(initRoute.deck === "radar" ? initRoute.sub : "bppush"); // bppush | top10 | newmaps
+	const [vaultSub, setVaultSub] = React.useState(initRoute.deck === "vault" ? initRoute.sub : "share"); // share | offline | settings
 	const [focusSkillReq, setFocusSkillReq] = React.useState(null);
-	React.useEffect(() => {
-		if (initialTab) setTab(initialTab);
-	}, [initialTab]);
-	const handleFocusSkillPlanner = (sk) => {
-		setFocusSkillReq({ skill: sk, ts: Date.now() });
-		setTab("planner");
-	};
-	const [activeSkill, setActiveSkill] = React.useState(skills[0]);
-	const [sortMode, setSortMode] = React.useState("median");
-	const [dedupe, setDedupe] = React.useState(true);
-	const [hideOutdated, setHideOutdated] = React.useState(true);
-	const panelRef = React.useRef(null);
 
-	React.useEffect(() => {
-		panelRef.current?.focus({ preventScroll: true });
+	const jumpToLegacy = React.useCallback((legacyId) => {
+		const r = mapLegacyTabToDeck(legacyId);
+		setDeck(r.deck);
+		if (r.deck === "radar") setRadarSub(r.sub);
+		if (r.deck === "vault") setVaultSub(r.sub);
 	}, []);
 
 	React.useEffect(() => {
-		if (data?.skills?.length && !data.skills.includes(activeSkill)) {
-			setActiveSkill(data.skills[0]);
-		}
+		if (initialTab) jumpToLegacy(initialTab);
+	}, [initialTab, jumpToLegacy]);
+
+	const handleFocusSkillPlanner = (sk) => {
+		setFocusSkillReq({ skill: sk, ts: Date.now() });
+		setDeck("autopilot");
+	};
+
+	const [activeSkill, setActiveSkill] = React.useState(skills[0]);
+	const [sortMode, setSortMode] = React.useState("median");
+	const [dedupe, setDedupe] = React.useState(true);
+	const panelRef = React.useRef(null);
+
+	React.useEffect(() => { panelRef.current?.focus({ preventScroll: true }); }, []);
+	React.useEffect(() => {
+		if (data?.skills?.length && !data.skills.includes(activeSkill)) setActiveSkill(data.skills[0]);
 	}, [data, activeSkill]);
 
-	const items = data ? getSortedTop10(data.rankings[activeSkill] || [], sortMode, dedupe, hideOutdated) : [];
-	const latest = data?.latestPlay;
+	const top10Items = data ? getSortedTop10(data.rankings[activeSkill] || [], sortMode, dedupe, true) : [];
 	const wuBar = clamp((liveWarmup?.bar ?? data?.warmup?.bar) ?? 0.5, 0, 1);
 	const wu = warmupStageOf(wuBar);
-	const wuStateCls = wu.id === "cold" ? "st-cold" : wu.id === "warming" ? "st-warm" : wu.id === "peak" ? "st-peak" : wu.id === "pushing" ? "st-push" : "st-fat";
-
-	const latestTopGains = latest
-		? Object.entries(latest.gains || {})
-				.filter(([, v]) => Number(v) > 0)
-				.sort((a, b) => Number(b[1]) - Number(a[1]))
-				.slice(0, 2)
-		: [];
-
-	const allNavItems = NAV_GROUPS.flatMap((g) => g.items);
-	const curNav = allNavItems.find((x) => x.id === tab) || allNavItems[0];
-
 	const hudEnabledCnt = [refreshCfg?.hudJudgements, refreshCfg?.hudNowPlaying, refreshCfg?.hudNextLevel, refreshCfg?.hudThermalPace].filter(Boolean).length;
 	const hudMuted = Boolean(refreshCfg?.hudMasterHide);
+	const newMapCnt = data?.newMaps?.length || 0;
 
-	const getNavBadge = (id) => {
-		if (id === "newmaps" && data?.newMaps?.length) return { text: String(data.newMaps.length), hot: true };
-		if (id === "offline" && offlineHistory?.length) return { text: String(offlineHistory.length), hot: false };
-		if (id === "share" && data?.nativePlaylists?.length) return { text: String(data.nativePlaylists.length), hot: false };
-		if (id === "settings") return { text: hudMuted ? "隐" : `${hudEnabledCnt}/4`, hot: false };
-		return null;
-	};
+	const DECKS = [
+		{ id: "autopilot", icon: "planner", label: "编排舱", badge: data?.nativePlaylists?.length ? String(data.nativePlaylists.length) : null },
+		{ id: "progression", icon: "skills", label: "成长舱", badge: null },
+		{ id: "radar", icon: "bppush", label: "冲榜舱", badge: newMapCnt > 0 ? `+${newMapCnt}` : null, hot: newMapCnt > 0 },
+		{ id: "vault", icon: "share", label: "档案库", badge: null },
+	];
 
 	return h(
 		"div",
@@ -13364,349 +13355,242 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 		h("div", { className: "backdrop", onClick: onClose }),
 		h(
 			"div",
-			{ ref: panelRef, tabIndex: -1, className: "panel", role: "dialog", "aria-label": "SkillPilot" },
-			// ── Left Navigation & Telemetry Rail ──
+			{ ref: panelRef, tabIndex: -1, className: "panel", role: "dialog", "aria-label": "SkillPilot CHRONO-7" },
+			// ── Top Flight Bar (Replaces 216px Left Sidebar!) ──
 			h(
-				"aside",
-				{ className: "rail" },
+				"header",
+				{ className: "c7-topbar" },
 				h(
 					"div",
-					{ className: "rail-brand" },
-					h(
-						"div",
-						{ className: "brand-row" },
-						h("h1", { className: "brand-name" }, h("span", { className: "brand-pip" }), "SkillPilot"),
-						h("span", { className: "badge", title: "7K Mania 专属战术控制台" }, "7K · 2.14"),
-					),
-					data &&
-						h(
-							"div",
-							{ className: "brand-sub" },
-							h("span", null, data.characterName || `角色 #${data.characterId || 1}`),
-							h("span", null, `${data.totalPlays}局 · 24h:${data.todayCount}`),
-						),
+					{ className: "c7-brand" },
+					h(Brand7Key, null),
+					h("span", { className: "c7-brand-title" }, "SKILLPILOT"),
+					h("span", { className: "c7-brand-ver", title: "7K Mania 专属航电控制台" }, "7K · 3.0"),
+					data && h("span", { className: "c7-char-tag" }, `${data.characterName || `#${data.characterId || 1}`} · ${data.totalPlays}局`),
 				),
 				h(
 					"nav",
-					{ className: "rail-nav", "aria-label": "功能分区" },
-					NAV_GROUPS.map((grp) =>
+					{ className: "c7-decks", "aria-label": "四大战术舱" },
+					DECKS.map((d) =>
 						h(
-							"div",
-							{ key: grp.label, className: "nav-group" },
-							h("div", { className: "nav-group-label" }, grp.label),
-							grp.items.map((it) => {
-								const b = getNavBadge(it.id);
-								return h(
-									"button",
-									{
-										key: it.id,
-										className: `nav-btn ${tab === it.id ? "on" : ""}`,
-										onClick: () => setTab(it.id),
-									},
-									h(Icon, { name: it.icon, size: 14 }),
-									h("span", { className: "nav-label" }, it.label),
-									b && h("span", { className: `nav-count ${b.hot ? "hot" : ""}` }, b.text),
-								);
-							}),
+							"button",
+							{
+								key: d.id,
+								className: `c7-deck-btn ${deck === d.id ? "on" : ""}`,
+								onClick: () => setDeck(d.id),
+							},
+							h(Icon, { name: d.icon, size: 13 }),
+							h("span", null, d.label),
+							d.badge && h("span", { className: `c7-deck-badge ${d.hot ? "hot" : ""}` }, d.badge),
 						),
 					),
 				),
+				h("span", { className: "spacer" }),
 				data &&
 					h(
 						"div",
-						{ className: "rail-telemetry" },
+						{ className: "c7-top-wu", title: "实时热身光谱（40%–60% 为黄金 Peak）" },
+						h("span", { style: { color: wu.id === "peak" ? "var(--gold)" : wu.id === "cold" ? "var(--cyan)" : "var(--ice)", fontWeight: 800 } }, `${Math.round(wuBar * 100)}% ${wu.label.split(" ")[0]}`),
 						h(
 							"div",
-							{
-								className: "wu-box",
-								title: liveWarmup?.live || data?.warmup?.live
-									? `实时 Warm-up 光谱（40%–60% 为黄金 Peak）· 压力 ${Math.round((liveWarmup?.minutes ?? data?.warmup?.minutes) || 0)}m · 物理 XP 保留 ${Math.round((1 - 0.95 * ((liveWarmup?.fatigue ?? data?.warmup?.fatigue) || 0)) * 100)}%`
-									: "等待从 host.api.me 同步实时 Warm-up 状态（点击右上角刷新数据立即同步）",
-							},
-							h(
-								"div",
-								{ className: "wu-head" },
-								h("span", { className: "wu-title" }, "Warm-up"),
-								h("span", { className: `wu-val ${wuStateCls}` }, (liveWarmup?.live || data?.warmup?.live) ? `${Math.round(wuBar * 100)}% · ${wu.label.split(" ")[0]}` : "待同步"),
-							),
-							h(
-								"div",
-								{ className: "wu-track" },
-								h("span", { className: "wu-zone" }),
-								h("span", { className: "wu-needle", style: { left: `${clamp(Math.round(wuBar * 100), 2, 98)}%` } }),
-							),
+							{ className: "c7-wu-mini-bar" },
+							h("span", { className: "c7-wu-mini-zone" }),
+							h("span", { className: "c7-wu-mini-pin", style: { left: `${clamp(Math.round(wuBar * 100), 3, 97)}%` } }),
 						),
-						latest &&
-							h(
-								"div",
-								{ className: "latest-mini" },
-								h(
-									"div",
-									{ className: "latest-mini-top" },
-									h("span", null, `上局 · ${fmtAgo(latest.playedAt)}`),
-									h("span", null, `${latest.rate.toFixed(2)}x · ${latest.acc.toFixed(1)}%`),
-								),
-								h("div", { className: "latest-mini-song", title: `${latest.title} [${latest.version}]` }, latest.title),
-								latestTopGains.length > 0 &&
-									h(
-										"div",
-										{ className: "latest-mini-tags" },
-										latestTopGains.map(([k, v]) => h("span", { key: k, className: "pill pill-xp" }, `${k} +${fmtXP(v)}`)),
-									),
-							),
 					),
 				h(
-					"div",
-					{ className: "rail-foot" },
-					h(
-						"button",
-						{
-							className: `btn ${!hudMuted && hudEnabledCnt > 0 ? "btn-active" : ""}`,
-							onClick: () => {
-								if (hudEnabledCnt === 0) setTab("settings");
-								else onUpdateRefreshCfg?.({ hudMasterHide: !hudMuted });
-							},
-							title: hudEnabledCnt === 0 ? "前往开启 HUD 悬浮窗" : "一键暂时隐藏 / 恢复显示桌面常驻 HUD 悬浮窗（不丢失单卡开关状态）",
+					"button",
+					{
+						className: `btn btn-xs ${!hudMuted && hudEnabledCnt > 0 ? "btn-active" : ""}`,
+						onClick: () => {
+							if (hudEnabledCnt === 0) { setDeck("vault"); setVaultSub("settings"); }
+							else onUpdateRefreshCfg?.({ hudMasterHide: !hudMuted });
 						},
-						h(Icon, { name: "hud", size: 13 }),
-						hudEnabledCnt === 0 ? "HUD: 关" : (hudMuted ? "HUD: 已隐" : `HUD: ${hudEnabledCnt}/4`),
-					),
-					h(
-						"button",
-						{ className: "btn", onClick: onOpenGuide, title: "查看快速上手指南" },
-						h(Icon, { name: "help", size: 13 }),
-						"指南",
-					),
+						title: "切换局内单条遥测 HUD 显示/隐藏",
+					},
+					hudEnabledCnt === 0 ? "HUD关" : (hudMuted ? "HUD隐" : "HUD"),
 				),
+				h("button", { className: "btn btn-xs", onClick: onRefresh, disabled: loading, title: "同步数据库" }, h(Icon, { name: "refresh", size: 12 }), loading ? "..." : "刷新"),
+				h("button", { className: "btn-ghost", onClick: onOpenGuide, title: "快速指南" }, h(Icon, { name: "help", size: 14 })),
+				h("button", { className: "close-btn", onClick: onClose, title: "关闭 (Esc)" }, h(Icon, { name: "close", size: 14 })),
 			),
 
-			// ── Right Main Workspace ──
+			// ── Main Deck Body ──
 			h(
 				"main",
 				{ className: "workspace" },
-				h(
-					"div",
-					{ className: "ws-header" },
-					h(
-						"div",
-						{ className: "ws-heading" },
-						h("h2", { className: "ws-title" }, curNav.title),
-						h("span", { className: "ws-sub" }, curNav.sub),
-					),
-					data && tab === "top10" &&
-						h("button", { className: "btn", onClick: () => exportCsv(data, sortMode) }, h(Icon, { name: "download", size: 13 }), "导出 CSV"),
-					data && tab === "newmaps" &&
-						h("button", { className: "btn btn-primary", onClick: onScanMaps }, h(Icon, { name: "newmaps", size: 13 }), "扫描新图"),
-					h(
-						"button",
-						{ className: "btn", onClick: onRefresh, disabled: loading, title: "立即重新读取本地 SQLite 战绩数据库" },
-						h(Icon, { name: "refresh", size: 13 }),
-						loading ? "同步中..." : "刷新数据",
-					),
-					h("button", { className: "close-btn", onClick: onClose, title: "关闭面板 (Esc)" }, h(Icon, { name: "close", size: 14 })),
-				),
-				tab === "settings"
-					? h(SettingsTab, {
-							refreshCfg,
-							chartStats,
-							onUpdateRefreshCfg,
-							onRebuildCharts,
-							onClearCharts,
-							onResetHudPos,
-							onResetLauncherPos,
-							onResetAllPrefs,
-							onImportBundle,
-							onOpenGuide,
-						})
+				deck === "vault" && vaultSub === "settings"
+					? h(
+							React.Fragment,
+							null,
+							h(
+								"div",
+								{ className: "c7-subbar" },
+								h(
+									"div",
+									{ className: "seg" },
+									[["share", "歌单与分享码"], ["offline", "战报与演进"], ["settings", "系统设置"]].map(([id, lbl]) =>
+										h("button", { key: id, className: vaultSub === id ? "on" : "", onClick: () => setVaultSub(id) }, lbl),
+									),
+								),
+							),
+							h(SettingsTab, {
+								refreshCfg, chartStats, onUpdateRefreshCfg, onRebuildCharts, onClearCharts,
+								onResetHudPos, onResetLauncherPos, onResetAllPrefs, onImportBundle, onOpenGuide,
+							}),
+					  )
 					: error
 						? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "数据库读取失败"), h("div", { className: "empty-desc" }, String(error)))
 						: !data
-							? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "正在加载本地 SQLite 战绩与曲库索引..."))
-							: tab === "planner"
-								? h(PlannerTab, { data, refreshCfg, focusSkillReq, onClearFocusSkill: () => setFocusSkillReq(null), onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction, onJumpTab: setTab })
-							: tab === "skills"
-								? h(SkillsGenesTab, { data, host, liveWarmup, onFocusSkillPlanner: handleFocusSkillPlanner, onProfileSynced })
-								: tab === "bppush"
-									? h(BpPushTab, { data, host, chartVersion, chartStats, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction, onJumpTab: setTab })
-									: tab === "passcheck"
-										? h(PassCheckTab, { data, chartVersion })
-										: tab === "share"
-											? h(ShareCodeTab, { data, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction })
-											: tab === "newmaps"
-												? h(NewMapsTab, { data, chartVersion, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction })
-											: tab === "offline"
-												? h(OfflineHistoryTab, {
-														history: offlineHistory,
-														data,
-														refreshCfg,
-														onUpdateRefreshCfg,
-														onPreviewPopup,
-														onClearHistory,
-													})
-												: h(
+							? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "正在载入 7K 航电数据..."))
+							: deck === "autopilot"
+								? h(PlannerTab, {
+										data, refreshCfg, chartVersion, focusSkillReq,
+										onClearFocusSkill: () => setFocusSkillReq(null),
+										onPlaylistsChanged: onPlaylistsChanged || onRefresh,
+										onNotifyAction, onJumpTab: jumpToLegacy,
+								  })
+								: deck === "progression"
+									? h(SkillsGenesTab, {
+											data, host, liveWarmup,
+											onFocusSkillPlanner: handleFocusSkillPlanner,
+											onProfileSynced,
+									  })
+									: deck === "radar"
+										? h(
+												"div",
+												{ style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" } },
+												h(
+													"div",
+													{ className: "c7-subbar" },
+													h(
 														"div",
-														{ style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" } },
+														{ className: "seg" },
+														[
+															["bppush", "PP / Acc 冲分"],
+															["top10", "单技效率 Top10"],
+															["newmaps", `新图与宝藏${newMapCnt > 0 ? ` (+${newMapCnt})` : ""}`],
+														].map(([id, lbl]) => h("button", { key: id, className: radarSub === id ? "on" : "", onClick: () => setRadarSub(id) }, lbl)),
+													),
+													h("span", { className: "spacer" }),
+													radarSub === "top10" &&
 														h(
 															"div",
-															{ className: "ctrl-bar" },
-															h(
+															{ className: "ctrl-row" },
+															h("div", { className: "seg" }, [["median", "实时区间"], ["peak", "峰值"], ["xpm", "XP/m"]].map(([id, l]) => h("button", { key: id, className: sortMode === id ? "on" : "", onClick: () => setSortMode(id) }, l))),
+															h("button", { className: `btn btn-xs ${dedupe ? "btn-active" : ""}`, onClick: () => setDedupe((v) => !v) }, dedupe ? "去重" : "全速率"),
+															h("button", { className: "btn btn-xs", onClick: () => exportCsv(data, sortMode) }, "CSV"),
+														),
+													radarSub === "newmaps" &&
+														h("button", { className: "btn btn-xs btn-primary", onClick: onScanMaps }, "扫描新图"),
+												),
+												radarSub === "bppush"
+													? h(BpPushTab, { data, host, chartVersion, chartStats, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction, onJumpTab: jumpToLegacy })
+													: radarSub === "newmaps"
+														? h(NewMapsTab, { data, chartVersion, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction })
+														: h(
 																"div",
-																{ className: "ctrl-row" },
-																h(
-																	"span",
-																	{ className: "pane-title" },
-																	"选择技能维度",
-																	h(
-																		"span",
-																		{ className: "legend-row" },
-																		h("span", { className: "legend-item" }, h("span", { className: "sdot sdot-imm" }), "免疫衰减"),
-																		h("span", { className: "legend-item" }, h("span", { className: "sdot sdot-mb" }), "吃 Mindblock"),
-																		(() => {
-																			const cal = data?.xpMultState?.bySkill?.[activeSkill];
-																			if (!cal) return null;
-																			const modeTxt = cal.mode === "live-exact"
-																				? "实时归一化"
-																				: cal.mode === "anchor"
-																					? `锚点校准(${cal.anchorCount}图)`
-																					: cal.mode === "epoch-est"
-																						? "转生估算·打1局锁定"
-																						: "历史实测";
-																			return h(
-																				"span",
-																				{
-																					className: "stat-mult",
-																					style: { marginLeft: "4px" },
-																					title: `当前 ${SKILL_LABELS[activeSkill] || activeSkill} 官方实时倍率 ${cal.curMult.toFixed(2)}x (P${cal.prestige} U${cal.upgrades} OD${cal.overdrive.toFixed(1)}) · 状态：${modeTxt}${cal.legacyScale < 0.98 ? ` · 旧纪元缩放 ×${cal.legacyScale.toFixed(2)}` : ""}`,
-																				},
-																				`×${cal.curMult.toFixed(2)} (${modeTxt})`,
-																			);
-																		})(),
-																	),
-																),
-																h("span", { className: "spacer" }),
+																{ style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" } },
 																h(
 																	"div",
-																	{ className: "seg" },
-																	[
-																		["median", "实时区间"],
-																		["peak", "当前峰值"],
-																		["xpm", "XP/m"],
-																	].map(([id, label]) =>
-																		h("button", { key: id, className: sortMode === id ? "on" : "", onClick: () => setSortMode(id) }, label),
+																	{ className: "ctrl-bar" },
+																	h(
+																		"div",
+																		{ className: "skill-grid" },
+																		skills.map((sk) => {
+																			const isImm = data.immuneSet.has(sk);
+																			const validCnt = (data.rankings[sk] || []).filter((it) => !it.outdated && it.medXp > 0).length;
+																			const [en, zh] = SKILL_SHORT[sk] || [sk, ""];
+																			return h(
+																				"button",
+																				{ key: sk, className: `skill-chip ${sk === activeSkill ? "on" : ""}`, onClick: () => setActiveSkill(sk) },
+																				h("span", { className: "skill-chip-main" }, h("span", { className: "skill-en" }, en), h("span", { className: "skill-zh" }, zh)),
+																				h("span", { className: "skill-meta" }, h("span", { className: "skill-cnt" }, validCnt), h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}` })),
+																			);
+																		}),
 																	),
 																),
-																h("button", { className: `btn btn-xs ${dedupe ? "btn-active" : ""}`, onClick: () => setDedupe((v) => !v), title: "同一张谱面仅保留最高效的一组倍速/Mods" }, dedupe ? "去重: 开" : "去重: 关"),
-																h("button", { className: `btn btn-xs ${hideOutdated ? "btn-active" : ""}`, onClick: () => setHideOutdated((v) => !v), title: "隐藏近期已跌至 0 XP 的谱面" }, hideOutdated ? "隐0XP: 开" : "隐0XP: 关"),
-															),
-															h(
-																"div",
-																{ className: "skill-grid" },
-																skills.map((sk) => {
-																	const isImm = data.immuneSet.has(sk);
-																	const validCnt = (data.rankings[sk] || []).filter((it) => !it.outdated && it.medXp > 0).length;
-																	const [en, zh] = SKILL_SHORT[sk] || [sk, ""];
-																	return h(
-																		"button",
-																		{
-																			key: sk,
-																			className: `skill-chip ${sk === activeSkill ? "on" : ""}`,
-																			onClick: () => setActiveSkill(sk),
-																			title: `${SKILL_LABELS[sk] || sk} · ${isImm ? "免疫 Mindblock" : "受 Mindblock 衰减影响"}`,
-																		},
-																		h("span", { className: "skill-chip-main" }, h("span", { className: "skill-en" }, en), h("span", { className: "skill-zh" }, zh)),
-																		h("span", { className: "skill-meta" }, h("span", { className: "skill-cnt" }, validCnt), h("span", { className: `sdot ${isImm ? "sdot-imm" : "sdot-mb"}` })),
-																	);
-																}),
-															),
-														),
-														h(
-															"div",
-															{ className: "table-wrap" },
-															!items.length
-																? h(
-																		"div",
-																		{ className: "empty" },
-																		h("div", { className: "empty-title" }, "该技能暂无有效正 XP 记录"),
-																		h("div", { className: "empty-desc" }, "完成任意一局产出该技能 XP 的谱面后，系统会自动将其纳入实时榜单。"),
-																	)
-																: h(
-																		"table",
-																		null,
-																		h(
-																			"thead",
-																			null,
-																			h(
-																				"tr",
+																h(
+																	"div",
+																	{ className: "table-wrap" },
+																	!top10Items.length
+																		? h("div", { className: "empty" }, h("div", { className: "empty-title" }, "暂无该技能有效记录"))
+																		: h(
+																				"table",
 																				null,
-																				h("th", { className: "ctr" }, "#"),
-																				h("th", null, "谱面 / 难度"),
-																				h("th", { className: "ctr" }, "Rate / Mods"),
-																				h("th", { className: "num" }, "实时 XP 区间"),
-																				h("th", { className: "num" }, "当前峰值 XP"),
-																				h("th", { className: "num" }, "每分钟 XP/m"),
-																				h("th", { className: "ctr" }, "热身倾向"),
-																				h("th", { className: "ctr" }, "24h Mindblock"),
-																				h("th", null, "附带副技能"),
-																			),
-																		),
-																		h(
-																			"tbody",
-																			null,
-																			items.map((it, i) =>
 																				h(
-																					"tr",
-																					{ key: `${it.bid}-${it.rate}-${it.mods}` },
-																					h("td", { className: `ctr rank ${i < 3 ? `rank-${i + 1}` : ""}` }, i + 1),
+																					"thead",
+																					null,
 																					h(
-																						"td",
+																						"tr",
 																						null,
-																						h(
-																							"div",
-																							{ className: "map-name", title: it.title },
-																							it.title,
-																							it.outdated && h("span", { className: "outdated" }, "已衰减完"),
-																							it.cliffWarn && h("span", { className: "cliff" }, "波动大"),
-																						),
-																						h("div", { className: "map-ver", title: it.version }, `${it.version || `ID:${it.bid}`} · ${fmtTime(it.effDur)} · ${it.avgAcc.toFixed(1)}%`),
+																						h("th", { className: "ctr" }, "#"),
+																						h("th", null, "谱面"),
+																						h("th", { className: "ctr" }, "配置"),
+																						h("th", { className: "num" }, "实时 XP / 效率"),
+																						h("th", { className: "ctr" }, "温向 · 衰减"),
 																					),
-																					h("td", { className: "ctr" }, h("span", { className: "pill" }, `${it.rate.toFixed(2)}x ${it.mods}`)),
-																					h(
-																						"td",
-																						{
-																							className: "num xp-main",
-																							title: `实时投影中位 ${fmtXP(it.medXp)} (区间 ${fmtXP(it.liveXpLo ?? it.medXp)}–${fmtXP(it.liveXpHi ?? it.medXp)}) · 当前倍率 ×${(it.curMult || 1).toFixed(2)}${it.histPeakXp > it.peakXp * 1.15 ? ` · 历史未缩放峰值 ${fmtXP(it.histPeakXp)}` : ""}`,
-																						},
-																						it.liveXpHi > it.liveXpLo ? `${fmtXP(it.liveXpLo)}–${fmtXP(it.liveXpHi)}` : fmtXP(it.medXp),
-																					),
-																					h(
-																						"td",
-																						{
-																							className: "num",
-																							title: it.histPeakXp > it.peakXp * 1.15 ? `当前实时倍率下峰值 ${fmtXP(it.peakXp)}（历史未缩放最高 ${fmtXP(it.histPeakXp)}）` : `当前实时倍率下最高 ${fmtXP(it.peakXp)}`,
-																						},
-																						fmtXP(it.peakXp),
-																					),
-																					h("td", { className: "num" }, `${fmtXP(it.medXpm)}/m`),
-																					h("td", { className: "ctr heat-txt" }, it.heatTag),
-																					h("td", { className: "ctr" }, h("span", { className: `tag-mb mb-${it.mbLevel}` }, it.mbLabel)),
-																					h("td", { className: "reason-cell", title: it.others }, it.others),
 																				),
-																			),
-																		),
-																	),
+																				h(
+																					"tbody",
+																					null,
+																					top10Items.map((it, i) =>
+																						h(
+																							"tr",
+																							{ key: `${it.bid}-${it.rate}-${it.mods}`, title: it.others ? `副产出: ${it.others}` : undefined },
+																							h("td", { className: `ctr rank ${i < 3 ? `rank-${i + 1}` : ""}` }, i + 1),
+																							h(
+																								"td",
+																								null,
+																								h("div", { className: "map-name" }, it.title),
+																								h("div", { className: "map-ver" }, `${it.version || `ID:${it.bid}`} · ${fmtTime(it.effDur)} · ${it.avgAcc.toFixed(1)}%`),
+																							),
+																							h("td", { className: "ctr" }, h("span", { className: "pill" }, `${it.rate.toFixed(2)}x ${it.mods || "NM"}`)),
+																							h(
+																								"td",
+																								{ className: "num" },
+																								h("div", { className: "xp-main" }, it.liveXpHi > it.liveXpLo ? `${fmtXP(it.liveXpLo)}–${fmtXP(it.liveXpHi)}` : fmtXP(it.medXp)),
+																								h("div", { className: "xp-sub" }, `${fmtXP(it.medXpm)}/m · 峰 ${fmtXP(it.peakXp)}`),
+																							),
+																							h(
+																								"td",
+																								{ className: "ctr" },
+																								h("span", { className: `tag-mb mb-${it.mbLevel}` }, `${it.heatTag} · ${it.mbLabel}`),
+																							),
+																						),
+																					),
+																				),
+																		  ),
+																),
+														  ),
+										  )
+										: h(
+												"div",
+												{ style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" } },
+												h(
+													"div",
+													{ className: "c7-subbar" },
+													h(
+														"div",
+														{ className: "seg" },
+														[["share", "歌单与分享码"], ["offline", "战报与演进"], ["settings", "系统设置"]].map(([id, lbl]) =>
+															h("button", { key: id, className: vaultSub === id ? "on" : "", onClick: () => setVaultSub(id) }, lbl),
 														),
 													),
+												),
+												vaultSub === "offline"
+													? h(OfflineHistoryTab, { history: offlineHistory, data, refreshCfg, onUpdateRefreshCfg, onPreviewPopup, onClearHistory })
+													: h(ShareCodeTab, { data, onPlaylistsChanged: onPlaylistsChanged || onRefresh, onNotifyAction }),
+										  ),
 			),
 		),
 	);
 }
 
-// Draggable edge-docking auto-tuck floating launcher (with zero-lag local 1s countdown)
+// Draggable edge-docking auto-tuck floating launcher with 7-Key Emblem
 function FloatingLauncher({ host, newCnt, hasSentinel, posVer, onToggle }) {
 	const [pos, setPos] = React.useState(() => loadLauncherPos());
-	React.useEffect(() => {
-		setPos(loadLauncherPos());
-	}, [posVer]);
+	React.useEffect(() => { setPos(loadLauncherPos()); }, [posVer]);
 	const [dragging, setDragging] = React.useState(false);
 	const [dragOffset, setDragOffset] = React.useState({ x: 0, y: 0 });
 	const [leftText, setLeftText] = React.useState("");
@@ -13717,8 +13601,7 @@ function FloatingLauncher({ host, newCnt, hasSentinel, posVer, onToggle }) {
 			try {
 				const play = host?.state?.current?.()?.play;
 				if (play && typeof play.endsAt === "number" && play.endsAt > Date.now()) {
-					const sec = Math.max(0, Math.ceil((play.endsAt - Date.now()) / 1000));
-					setLeftText(fmtTime(sec));
+					setLeftText(fmtTime(Math.max(0, Math.ceil((play.endsAt - Date.now()) / 1000))));
 					return;
 				}
 			} catch { /* ignore */ }
@@ -13733,81 +13616,42 @@ function FloatingLauncher({ host, newCnt, hasSentinel, posVer, onToggle }) {
 		if (e.button !== 0) return;
 		e.stopPropagation();
 		const rect = typeof e.currentTarget?.getBoundingClientRect === "function" ? e.currentTarget.getBoundingClientRect() : null;
-		dragRef.current = {
-			id: e.pointerId,
-			x: e.clientX,
-			y: e.clientY,
-			startTop: rect ? rect.top : pos.topPct * (window.innerHeight || 720),
-			moved: false,
-		};
+		dragRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY, startTop: rect ? rect.top : pos.topPct * (window.innerHeight || 720), moved: false };
 		try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
 	};
-
 	const onPointerMove = (e) => {
 		const d = dragRef.current;
 		if (!d || d.id !== e.pointerId) return;
-		const dx = e.clientX - d.x;
-		const dy = e.clientY - d.y;
+		const dx = e.clientX - d.x, dy = e.clientY - d.y;
 		if (!d.moved && Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
-		d.moved = true;
-		setDragging(true);
-		setDragOffset({ x: dx, y: dy });
+		d.moved = true; setDragging(true); setDragOffset({ x: dx, y: dy });
 	};
-
 	const finishDrag = (e) => {
 		const d = dragRef.current;
 		if (!d || d.id !== e.pointerId) return;
-		dragRef.current = null;
-		setDragging(false);
-		setDragOffset({ x: 0, y: 0 });
-		if (!d.moved) {
-			onToggle?.();
-			return;
-		}
-		const w = Math.max(1, window.innerWidth || 1280);
-		const hWin = Math.max(1, window.innerHeight || 720);
-		const side = e.clientX > w / 2 ? "right" : "left";
-		const topPct = clamp((d.startTop + (e.clientY - d.y)) / hWin, 0.05, 0.91);
-		const next = { side, topPct };
-		setPos(next);
-		saveLauncherPos(next);
+		dragRef.current = null; setDragging(false); setDragOffset({ x: 0, y: 0 });
+		if (!d.moved) { onToggle?.(); return; }
+		const w = Math.max(1, window.innerWidth || 1280), hWin = Math.max(1, window.innerHeight || 720);
+		const next = { side: e.clientX > w / 2 ? "right" : "left", topPct: clamp((d.startTop + (e.clientY - d.y)) / hWin, 0.05, 0.91) };
+		setPos(next); saveLauncherPos(next);
 	};
-
-	const cancelDrag = (e) => {
-		const d = dragRef.current;
-		if (!d || d.id !== e.pointerId) return;
-		dragRef.current = null;
-		setDragging(false);
-		setDragOffset({ x: 0, y: 0 });
-	};
-
-	const onClick = (e) => {
-		if (e.detail === 0) onToggle?.(); // Keyboard Enter / Space support
-	};
-
-	const style = {
-		top: `${(pos.topPct * 100).toFixed(1)}vh`,
-		...(dragging ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` } : {}),
-	};
+	const cancelDrag = () => { dragRef.current = null; setDragging(false); setDragOffset({ x: 0, y: 0 }); };
 
 	return h(
 		"button",
 		{
 			className: `launcher side-${pos.side}${leftText ? " is-playing" : ""}${dragging ? " dragging" : ""}${newCnt > 0 ? " expanded" : ""}`,
-			style,
-			onPointerDown,
-			onPointerMove,
-			onPointerUp: finishDrag,
-			onPointerCancel: cancelDrag,
-			onClick,
-			title: "SkillPilot 战术控制台 · 单击打开，拖动可贴靠左右屏幕边缘并自动缩进 (Ctrl+Shift+K)",
+			style: { top: `${(pos.topPct * 100).toFixed(1)}vh`, ...(dragging ? { transform: `translate(${dragOffset.x}px, ${dragOffset.y}px)` } : {}) },
+			onPointerDown, onPointerMove, onPointerUp: finishDrag, onPointerCancel: cancelDrag,
+			onClick: (e) => { if (e.detail === 0) onToggle?.(); },
+			title: "SKILLPILOT CHRONO-7 · 单击打开，拖拽贴边 (Ctrl+Shift+K)",
 		},
-		h("span", { className: "brand-pip" }),
-		hasSentinel && h("span", { className: "sentinel-dot", title: "挂机哨兵有待查看的异常或里程碑提醒" }),
+		h(Brand7Key, null),
+		hasSentinel && h("span", { className: "sentinel-dot" }),
 		leftText
-			? h(React.Fragment, null, h("span", { className: "launcher-time" }, leftText), h("span", { className: "launcher-sep" }), h("span", { className: "launcher-sub" }, "SkillPilot"))
-			: h("span", null, "SkillPilot"),
-		newCnt > 0 && h("span", { className: "badge", style: { marginLeft: "2px" } }, `+${newCnt}`),
+			? h(React.Fragment, null, h("span", { className: "launcher-time" }, leftText), h("span", { className: "launcher-sep" }), h("span", { className: "launcher-sub" }, "PILOT"))
+			: h("span", null, "SKILLPILOT"),
+		newCnt > 0 && h("span", { className: "badge" }, `+${newCnt}`),
 	);
 }
 
@@ -14487,7 +14331,7 @@ export const mount = (meta, host) => {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v2.14.0 ready — 7K Mania Exclusive · Acc+Focus Synergy, Long-Horizon Peak Engine & Official Lv.100+ Prestige Advisor (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v3.0.0 ready — 7K Mania Exclusive · CHRONO-7 Flight Deck UI (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {

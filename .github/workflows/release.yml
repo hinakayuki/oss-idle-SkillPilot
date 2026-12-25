@@ -114,9 +114,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
           PRERELEASE: ${{ inputs.prerelease || false }}
+          COMMIT_MSG: ${{ github.event.head_commit.message || '' }}
         run: |
           PRE_FLAG=""
-          if [ "$PRERELEASE" = "true" ]; then
+          if [ "$PRERELEASE" = "true" ] || [[ "$TAG" == *-* ]] || echo "$COMMIT_MSG" | grep -iqE '\[pre-?release\]'; then
             PRE_FLAG="--prerelease"
           fi
 
