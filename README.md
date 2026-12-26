@@ -4,7 +4,7 @@
 
 **专为 `oss!idle`（7K Mania 专属）打造的原生黑曜石玫红战术挂机与冲榜控制台**
 
-[![Release](https://img.shields.io/badge/release-v2.14.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.1.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
 [![Auto Release CI](https://img.shields.io/github/actions/workflow/status/hinakayuki/oss-idle-SkillPilot/release.yml?branch=main&style=flat-square&label=CI%20%2F%20Release&color=10b981)](https://github.com/hinakayuki/oss-idle-SkillPilot/actions/workflows/release.yml)
 [![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#四大分区与九大战术版块)
 [![AST Safety](https://img.shields.io/badge/addonRules%20AST-0%20violations-38bdf8?style=flat-square)](#核心底层引擎特性)
@@ -17,7 +17,7 @@
 
 ## 简介
 
-**SkillPilot**，一款深度对齐 `oss!idle` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。融合了 **官方 Mindblock 50 局滑动窗曲线、`/me` 在线反解谱面真实热量自学习、24h 跨圈闭环接缝验证、Acc+Focus 防漂移协同排程、长程编排修复与官方 Lv.100+ 经验断崖转生顾问**，并内置 **全站信息分层与视觉减负重构**、**局内 PP 计算器 `rosu-pp` 真实星数反推校准**、**全站歌单热覆盖与 2s `↻` 一键热切换套件** 与 **官方 `xpMultiplier` 实时 XP 区间投影**。
+**SkillPilot `v3.1.0`**，一款深度对齐 `oss!idle 1.6.1.0` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。内嵌 **官方开源 7K 逐音符 Bot 离线模拟器（`LocalMania` · AGPL-3.0）与逐局蒙特卡洛模拟**、**实测冲分 / 极限试打与角色自适应回归**、**Web Worker 可暂停后台全库建模**、**融合版 Peak 恒温防漂移编排（24h 跨轮零越界 + Acc/Focus 专项与多技能双产加权）**、**离线整段 XP 回推与个人热身校准**、**SmartUpgrades 双算法成长预测**，以及 **CHRONO-7 航电控制台、全站歌单热覆盖与一键自动更新器**。
 
 ---
 
@@ -47,10 +47,14 @@
   基于官方 Bot 实力映射曲线 `Et = [[0,0], [90,90], [110,100], [200,120]]`（`0–90` 斜率 `1.0`、`90–110` 折半 `0.5`、`110+` 仅 `0.222`）、Lv.100+ 单级 `10.1M` 经验断崖与转生瞬间 `effectiveLevel` 归零机制，自动识别 **`建议转生` / `非冲榜可转` / `按基因可转`**（冲榜期暂泊 Lv.100 避开掉准阵痛，空档期分批转生靠 Prestige 叠满 110 有效级），并驱动「**智能短板**」一键锁定最高 ROI 技能。
 - **🎯 准度瓶颈一行诊断与 `Focus` 长曲漂移模型**
   量化 `Accuracy` 50% 按键强制分支与 `Focus` 稳态维持窗口（`25s → 165s` 三次贝塞尔曲线），在体检页与冲榜页精准预警超出当前 `Focus` 稳态时长的后半程掉准/暴死曲目。
-- **🗄️ 独立 `64MB` `.osu` 谱面物理缓存库**
-  后台增量解析本地谱面峰值 NPS、LN 密度与排列压力（支持在 UI 内热调缓存上限），为 **歌单体检**、**PP 冲榜** 与 **新图首测雷达** 提供毫秒级全库物理血条模拟。
-- **🛡️ 零违规沙箱安全与可拖拽贴边悬浮球**
-  仅做 SQLite 只读分析与 IndexedDB 不重名新歌单冷启动落盘，绝不篡改运行中内存状态；侧边黑曜石玫红菱标胶囊支持自由拖拽贴边、自动半缩进防遮挡与当前曲目剩余时间倒计时。
+- **🧪 内嵌官方 7K 逐音符离线模拟器（`LocalMania`）与实测冲分 / 极限试打**
+  直接基于 `oss!idle` 公开 7K Bot 模拟器（AGPL-3.0，随附 `LICENSE`）在本地跑逐音符蒙特卡洛抽样（4–64 次，给出 95% Wilson 通过率区间、最低血量 `P10`、通关 Acc 中位数与失败时间中位数）；支持 **「逐局模拟 / 按模拟重排」**、**「测相邻倍率 (±0.05×)」**、**「记为打不过」实战限制** 与 **本机历史回放验证**。
+- **🗄️ Web Worker 异步 `64MB` `.osu` 谱面物理缓存库与逐列纵连建模**
+  优先使用本地 Web Worker 单文件渐进式解析本地 7K 谱面逐键模型（游玩中自动降频、支持在「系统设置」开关「自动全库建模」或随时「暂停建模」），精准计算峰值 NPS、LN 密度、逐列独立时间窗纵连 `laneJacks` 与多押压力。*注：雷达与宝藏仅在已有原始逐键模型时推荐新图，首次使用或换曲库请先执行「立即全库建模」。*
+- **🧭 个人热身校准、离线 XP 回推与可选跨库只读历史**
+  无需挂着页面逐局观察：下次上线同步即可用两次上线的角色 XP 与成绩反推整段热身偏差，并对无实测图采用 k-NN 相似谱面估算热身负荷；同时支持在 `7k-score-tracker` 已安装时以**只读方式**读取其最近 100 项同角色 7 天内热身记录（可在「系统设置」随时关闭，绝不建空库、绝不上传），并支持导出脱敏校准包 `SkillPilot-calibration.json`。
+- **🛡️ 零违规沙箱安全与事务级歌单写入**
+  取消旧版 110 条硬截断，新建与覆盖歌单均使用 SQLite `SAVEPOINT` 事务与预编译逐条写入（失败自动回滚），写入前自动核验在线角色合法倍速并在实际队列与保存歌单无交集时主动提醒；顶部与侧边可拖拽磁性贴边 HUD 支持一键折叠与防遮挡。
 
 ---
 
@@ -59,7 +63,7 @@
 ### 1. 挂机与歌单
 | 版块 | 核心能力 |
 | :--- | :--- |
-| **Peak 智能编排** | 基于官方 `0–420m` 曲线与 `played.js` 公式编排 `4 / 8 / 12 / 24h` 恒温歌单：接入 **Speed 转生倍速解锁门禁**（自动拦截未解锁倍速并平滑降级至已解锁实测倍速）与 **防冷手且防 Pushing 对称闭环控温**（锁定 `40%–60%` 中心腹地）；专项适配 `Focus`（仅选 `>driftHoldSec` 有效产 XP 区间长曲）与 `Accuracy`（高腹地 `100%` 热身守护 `99.5%` 门槛 + `HR×1.1` 优选）；已纠偏 7K `RT`（`Right Thumb` 布局选项不抗 Mindblock），全程依赖真实 24h `c24` 配额扣减、多图轮换与免疫副产补齐。 |
+| **Peak 智能编排** | 对齐 `oss!idle 1.6.1.0` `fatigue.ts` 与 `warmupStage.ts` 物理底座（24h 跨轮接缝验证 0 越界、自学习服务器结算延迟、无截断 SQLite 事务写入），并融合实战选曲大脑（`Acc/Focus` 专项亲和、多技能双产 `coYield` 协同、Peak 安全腹地 XP 优先护栏、防连刷轮换、容忍偶发单次 Fail）；支持**「逐局模拟 / 按模拟重排」**与可选**「激进探索」**（Peak 期穿插 ≤15% 预算新图/新合法倍速，72h 冷却）。 |
 | **歌单体检预测** | 支持体检 **当前实时播放队列** 及任意已保存歌单；融合自校准血条模拟、序列热身 `fR` 折损、`Focus` 长曲漂移检测与 **`⚠️ 倍速未解锁` 预警**，逐行展示通关百分比、最低血量与风险标签。 |
 | **歌单库与分享码** | 内含 `本地歌单库`、`Base64 导入 / 导出`、`历史备份箱` 三大视图；支持单曲重复次数透视、`SPPL1:` 分享码跨玩家互通与一键冷启动克隆还原。 |
 
@@ -68,12 +72,12 @@
 | :--- | :--- |
 | **技能效率榜** | 基于本地 SQLite 真实结算记录列出各技能效率 Top 10（支持近期中位 XP / 单局峰值 / 每分钟 `XP/m` 排序、热身倾向、24h Mindblock 衰减标记与导出 CSV）。 |
 | **技能与基因** | 同步实时等级、转生、Overdrive 与 Warm-up；对任意歌单逐局模拟热身稳态推算转生/升级 ETA；集成 **智能转生顾问**、`Et` 90/110 拐点徽章、**准度瓶颈诊断**、一键 **`冲此技能`**、**基因环只读切树模拟器** 与基因 Climaxx (`λ`) 性价比顾问。 |
-| **PP 冲榜推荐** | 汇总 `BP100 / BP200` 加权 PP 与准度；基于纯 NM 自校准模型 + 全库 `.osu` 物理建模 + `Focus` 防漂移歌长权重，输出 3 档 `PP Push`（激进/稳健/极稳）与 3 档 `Acc Push` 置信度榜单，支持联网名次估算与一键建单。 |
+| **PP 冲榜推荐** | 汇总 `BP100 / BP200` 加权 PP 与准度（自动剔除 Loved/非 Ranked 图）；新增**「实测冲分 / 极限试打」**（个人自适应特征回归、±0.05× 三档逐音符模拟试算、「记为打不过」实战限制、本机 MAE 回放验证与导出 `SkillPilot-validation.json`），兼顾激进/稳健/熟图提速三大策略。 |
 
 ### 3. 监控与战报
 | 版块 | 核心能力 |
 | :--- | :--- |
-| **雷达与宝藏挖掘** | 后台轻量巡检 `#maps` 新下载谱面并计算安全首测倍速；新增 **「未打曲库宝藏挖掘」**，直接扫描 `64MB` 本地 `.osu` 物理缓存（LN/纵连/SV/和弦/平滑度 × 5 分钟黄金歌长倍率），按目标技能淘出高产未打粮图并一键生成 Top 10 摸底歌单。 |
+| **雷达与宝藏挖掘** | 后台轻量巡检 `#maps` 新下载谱面并计算安全首测倍速；**「未打曲库宝藏挖掘」**基于逐键 `.osu` 模型与逐列纵连检查，支持每批 `10 / 25 / 50 / 100` 首「换一批」、单图**「跳过」**全局排除与 72h 冷却，并支持一键导出脱敏 `SkillPilot-calibration.json`。 |
 | **战报与演进趋势** | 内置纯 SVG **本轮/近 50 局单局 XP 波动柱图**（含 Pass/Fail 着色与末段效率变化 %）、**近 30 天日产 XP × PP/均准度双轨演进时间轴**（自动每日落盘并随 JSON 迁移包同步），以及离线挂机收益结算战报与回放。 |
 
 ### 4. 系统与设置
@@ -85,14 +89,29 @@
 
 ## 快速安装与更新
 
-1. 前往 [**Releases 页面**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest) 下载最新版：
-   - 推荐完整包：[ **`SkillPilot-latest.zip`** ](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/SkillPilot-latest.zip)（解压至游戏目录 `addons/SkillPilot/addon.js`）
-   - 或下载单文件：[ **`addon.js`** ](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/addon.js)（在游戏内 **Add-ons** 页面直接导入本地文件）
-2. 导入成功后，屏幕边缘会出现黑曜石玫红菱标 **`SkillPilot`** 悬浮胶囊：
+### ⚡ 推荐方式：一键安装 / 自动更新（3 秒原地升级，无需手动拖文件）
+
+**方式一 · 一行 PowerShell 命令（零依赖，自动寻址 + SHA-256 校验）：**
+```powershell
+# 安装 / 更新最新正式版 (Stable)
+irm https://raw.githubusercontent.com/hinakayuki/oss-idle-SkillPilot/main/scripts/install.ps1 | iex
+
+# 安装 / 更新抢先体验版 (Pre-release)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hinakayuki/oss-idle-SkillPilot/main/scripts/install.ps1))) -Channel prerelease
+```
+
+**方式二 · 双击更新器（适合日常挂机玩家）：**
+- 从 [**Releases 页面**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases) 下载 **`SkillPilot-Updater.cmd`** 放到桌面或任意位置；
+- 以后每次收到插件内 **`⬆ 新版可用`** 提示时，直接双击它选 `1`（正式版）或 `2`（Pre-release），自动探测并记住你的 `oss!idle/addons` 目录，校验哈希后原地覆盖，原有配置/备份/物理缓存全部保留！
+
+### 手动安装方式
+1. 前往 [**Releases 页面**](https://github.com/hinakayuki/oss-idle-SkillPilot/releases) 下载：
+   - 完整包：[ **`SkillPilot-latest.zip`** ](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/SkillPilot-latest.zip)（解压至游戏目录 `addons/SkillPilot/addon.js`）
+   - 单文件：[ **`addon.js`** ](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest/download/addon.js)（在游戏内 **Add-ons** 页面直接导入本地文件）
+2. 导入成功后，屏幕边缘会出现 **`SkillPilot`** 悬浮胶囊：
    - **单击胶囊** 或按快捷键 **`Ctrl + Shift + K`** 呼出/收起控制台（按 **`Esc`** 快速关闭）；
    - **按住拖拽** 可自由调整上下高度与左/右贴边位置，移开鼠标自动半缩进不挡视野；
    - 点击控制台右上角 **`? 帮助`** 可随时查阅内置完整交互指南。
-3. **版本更新**：下载新版覆盖 `addons/SkillPilot/addon.js`（或在 Add-ons 页面重新导入）后重启一次游戏，确认侧栏顶部徽标显示 `7K · 2.13`。
 
 <details>
 <summary><b>💡 写入的新歌单如何 100% 稳定加载？（冷启动歌单生效三步曲）</b></summary>

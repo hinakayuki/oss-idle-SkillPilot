@@ -87,11 +87,12 @@ jobs:
         run: |
           rm -rf dist stage
           mkdir -p dist stage/SkillPilot
-          cp addon.js README.md .oss-idle.json stage/SkillPilot/
+          cp addon.js README.md LICENSE .oss-idle.json stage/SkillPilot/
           (cd stage && zip -r "../dist/SkillPilot-${TAG}.zip" SkillPilot)
           cp "dist/SkillPilot-${TAG}.zip" dist/SkillPilot-latest.zip
           cp addon.js dist/addon.js
-          (cd dist && sha256sum "SkillPilot-${TAG}.zip" SkillPilot-latest.zip addon.js > SHA256SUMS.txt)
+          cp scripts/SkillPilot-Updater.cmd dist/SkillPilot-Updater.cmd
+          (cd dist && sha256sum "SkillPilot-${TAG}.zip" SkillPilot-latest.zip addon.js SkillPilot-Updater.cmd > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Create git tag if missing
@@ -126,6 +127,7 @@ jobs:
               "dist/SkillPilot-${TAG}.zip" \
               "dist/SkillPilot-latest.zip" \
               "dist/addon.js" \
+              "dist/SkillPilot-Updater.cmd" \
               "dist/SHA256SUMS.txt" \
               --clobber
           else
@@ -133,6 +135,7 @@ jobs:
               "dist/SkillPilot-${TAG}.zip" \
               "dist/SkillPilot-latest.zip" \
               "dist/addon.js" \
+              "dist/SkillPilot-Updater.cmd" \
               "dist/SHA256SUMS.txt" \
               --title "SkillPilot ${TAG}" \
               --generate-notes \

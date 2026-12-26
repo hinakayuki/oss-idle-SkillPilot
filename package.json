@@ -1,0 +1,17 @@
+{
+  "name": "oss-idle-skillpilot",
+  "version": "3.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node scripts/verify.mjs && node scripts/thermal.mjs && node scripts/check.mjs && node scripts/offline.mjs && node scripts/explore.mjs"
+  },
+  "devDependencies": {
+    "acorn": "8.19.2",
+    "esbuild": "0.28.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sql.js": "1.17.0",
+    "zod": "4.6.7"
+  }
+}
