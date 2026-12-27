@@ -1,4 +1,4 @@
-// SkillPilot 3.2.0 (7K Mania Exclusive · CHRONO-7 Flight Deck UI/UX Overhaul)
+// SkillPilot 3.2.1 (7K Mania Exclusive · CHRONO-7 Flight Deck UI/UX Overhaul)
 // Local revision of the 3.0.0 pre-release. Keep CHRONO-7 and the v3 XP ledger.
 // 7K planning, progression recovery and opt-in exploration. See README for limits.
 // Original project https://github.com/hinakayuki/oss-idle-SkillPilot
@@ -4204,7 +4204,7 @@ async function adaptReview(hist,anchors=[],valid=()=>true,tick=()=>{}){
   return out;
  };
  if(samples.length<5)return null;
- const result={version:'3.2.0',mode:'7K-NM-completed-MAE',tracked:samples.filter(r=>r.tracked).length,all:metrics(samples)};
+ const result={version:'3.2.1',mode:'7K-NM-completed-MAE',tracked:samples.filter(r=>r.tracked).length,all:metrics(samples)};
  // Never export a small cell, including one recoverable by subtracting the other cell.
  const map=metrics(samples.filter(r=>r.kind==='map')),rate=metrics(samples.filter(r=>r.kind==='rate'));
  if(map&&rate)Object.assign(result,{map,rate});
@@ -4677,7 +4677,7 @@ const PROGRESS_SNAP_KEY = "skillpilot:progress-snap:v1";
 const PREFS_KEY = "skillpilot:prefs:v1";
 const SP_UPDATE_CACHE_KEY = "skillpilot:update-check:v1";
 const SP_GITHUB_REPO = "hinakayuki/oss-idle-SkillPilot";
-const SP_CURRENT_VERSION = "3.2.0";
+const SP_CURRENT_VERSION = "3.2.1";
 const SP_UPDATE_TTL_MS = 12 * 60 * 60 * 1000;
 const SHARE_PREFIX = "SPPL1:";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -5908,7 +5908,8 @@ function checkedEntries(entries, steps) {
 function spReadLiveStateSkillsMap(host = null) {
 	const out = new Map();
 	try {
-		const raw = (host?.state?.current?.() || globalThis.ossIdle?.state?.current?.())?.skills;
+		const st = host?.state?.current?.() || globalThis.ossIdle?.state?.current?.();
+		const raw = st?.skills ?? st?.character?.skills;
 		if (Array.isArray(raw)) {
 			for (const item of raw) {
 				const k = String(item?.skill || item?.name || "").toLowerCase();
@@ -5921,6 +5922,64 @@ function spReadLiveStateSkillsMap(host = null) {
 		}
 	} catch { /* ignore */ }
 	return out;
+}
+
+function spNormalizeStateSkill(sk, stS) {
+	if (!stS || typeof stS !== "object") return null;
+	const hasAny = typeof stS.xp_level === "number" || typeof stS.xpLevel === "number"
+		|| typeof stS.level === "number" || typeof stS.upgrades === "number" || typeof stS.prestige === "number";
+	if (!hasAny) return null;
+	const xpLv = typeof stS.xp_level === "number" ? Number(stS.xp_level)
+		: typeof stS.xpLevel === "number" ? Number(stS.xpLevel)
+		: typeof stS.level === "number" ? Number(stS.level) : null;
+	const playLevel = Number.isFinite(stS.playLevel) ? Number(stS.playLevel)
+		: (Number.isFinite(stS.level) && (typeof stS.xp_level === "number" || typeof stS.xpLevel === "number")
+			? Number(stS.level) + Number(stS.progress || 0) / 100
+			: undefined);
+	return {
+		skill: sk,
+		level: xpLv,
+		xp: stS.xp != null ? Number(stS.xp) : null,
+		lifetimeXp: stS.total_xp != null ? Number(stS.total_xp) : (stS.lifetimeXp != null ? Number(stS.lifetimeXp) : null),
+		prestige: typeof stS.prestige === "number" ? Number(stS.prestige) : null,
+		upgrades: typeof stS.upgrades === "number" ? Number(stS.upgrades) : null,
+		overdrive: stS.overdrive != null ? Number(stS.overdrive) : null,
+		playLevel,
+		xpMultiplier: Number(stS.xp_multipliers?.total ?? stS.xpMultiplier) || null,
+	};
+}
+
+function spMergeFresherSkill(sk, apiS, stRaw, dbS = {}) {
+	const st = spNormalizeStateSkill(sk, stRaw);
+	const hasApi = Boolean(apiS && typeof apiS === "object" && (typeof apiS.level === "number" || typeof apiS.prestige === "number" || typeof apiS.upgrades === "number"));
+	if (!st && !hasApi) return dbS && typeof dbS === "object" ? { skill: sk, ...dbS } : null;
+	let preferSt = false;
+	if (st && hasApi) {
+		const stP = st.prestige ?? Number(apiS.prestige || 0), apP = Number(apiS.prestige || 0);
+		const stU = st.upgrades ?? Number(apiS.upgrades || 0), apU = Number(apiS.upgrades || 0);
+		if (stP !== apP) preferSt = stP > apP;
+		else if (stU !== apU) preferSt = stU > apU;
+		else if (st.lifetimeXp != null && apiS.lifetimeXp != null && st.lifetimeXp !== apiS.lifetimeXp) preferSt = st.lifetimeXp > apiS.lifetimeXp;
+		else if (st.level != null && typeof apiS.level === "number" && st.level !== apiS.level) preferSt = st.level > apiS.level;
+		else if (st.xp != null && apiS.xp != null && st.xp !== apiS.xp) preferSt = st.xp > apiS.xp;
+	} else if (st && !hasApi) {
+		preferSt = true;
+	}
+	const pri = preferSt ? st : apiS;
+	const sec = preferSt ? apiS : st;
+	const pick = (a, b, c, dflt = 0) => (a != null && Number.isFinite(Number(a)) ? Number(a) : b != null && Number.isFinite(Number(b)) ? Number(b) : c != null && Number.isFinite(Number(c)) ? Number(c) : dflt);
+	return {
+		...dbS,
+		skill: sk,
+		level: pick(pri?.level, sec?.level, dbS?.level, 0),
+		xp: pick(pri?.xp, sec?.xp, dbS?.xp, 0),
+		lifetimeXp: Math.max(pick(pri?.lifetimeXp, sec?.lifetimeXp, dbS?.lifetimeXp ?? dbS?.totalXp, 0), 0),
+		prestige: pick(pri?.prestige, sec?.prestige, dbS?.prestige, 0),
+		upgrades: pick(pri?.upgrades, sec?.upgrades, dbS?.upgrades, 0),
+		overdrive: pick(pri?.overdrive, sec?.overdrive, dbS?.overdrive, 0),
+		playLevel: pri?.playLevel ?? sec?.playLevel ?? dbS?.playLevel,
+		xpMultiplier: pri?.xpMultiplier || sec?.xpMultiplier || dbS?.xpMultiplier || null,
+	};
 }
 
 function spUnlockedRateBounds(data, host = null) {
@@ -9738,11 +9797,11 @@ const rows = await selectSql(
 	const now = Date.now();
 	const cutoff24h = now - DAY_MS;
 
-	// Prefer authenticated held levels, including an explicit level zero after Prestige.
+	// Prefer the freshest state between /me and live host.state.skills (captures instant SmartUpgrades & Prestige level drops!).
 	const liveStMap=spReadLiveStateSkillsMap(host);
 	for (const sk of skills) {
-		const raw=liveProfile?.skills?.[sk] ?? liveStMap.get(sk);
-		if (raw) skillDetails[sk]={...skillDetails[sk],...raw};
+		const merged=spMergeFresherSkill(sk, liveProfile?.skills?.[sk], liveStMap.get(sk), skillDetails[sk]);
+		if (merged) skillDetails[sk]=merged;
 		if (skillDetails[sk]) charSkills[sk]=spEtMappedLevel(spEffectiveLevelOf(skillDetails[sk]));
 	}
 	const delaySec=queueDelay();
@@ -10713,10 +10772,16 @@ function buildPushRecommendations(data, { bpLimit = 100, minPassProb = 74, accTi
  const bans = frontBans(data.characterId);
 	const testRates = allTestRates.filter((r) => spIsRateUnlocked(r, rateBounds));
 	if (!testRates.length) testRates.push(1.00);
+	const minTestRatePow = Math.pow(testRates[0] || 1, 0.90);
+	const maxTestRatePow = Math.pow(testRates[testRates.length - 1] || 1, 0.90);
+	const minEffSrGate = safeSr * 0.62;
+	const maxEffSrGate = limitSr * maxSrFactor;
 
 	for (const [bid, m] of metaCache.entries()) {
 		if (!m || !(m.sr > 0)) continue;
 		if (m.keys && m.keys !== targetKeys) continue;
+		// Fast O(1) outer star-range skip before entering 20-rate inner loop
+		if (m.sr * maxTestRatePow < minEffSrGate || m.sr * minTestRatePow > maxEffSrGate) continue;
 		if (isLovedOrUnranked(bid, m)) continue;
 		const durSec = normalizeDurSec(m.dur || 0) || 150;
 		const objects = Number(m.objects || 0);
@@ -12607,7 +12672,7 @@ function calibrationData(data,shown=[]){
 		maps[bid]=[meta?.sr,meta?.dur,meta?.bpm,meta?.objects,chart?.p95Nps,chart?.peakColNps,chart?.peakJack1s,
 			chart?.lnRatio,chart?.maxSimulHold,chart?.svJumps,chart?.chord3Pct,chart?.chord4Pct,chart?.hp,chart?.od];
 	}
-	return {version:"3.2.0",mode:"mania7k",order:SKILLS_7K,skills:skillVector(data.skillDetails),
+	return {version:"3.2.1",mode:"mania7k",order:SKILLS_7K,skills:skillVector(data.skillDetails),
 		held:SKILLS_7K.map(k=>{const v=data.skillDetails[k];return [v?.level,v?.xp,v?.lifetimeXp];}),
 		delay:queueDelay(),timing:data.timing,thermal:(data.thermalRows||[]).map(x=>[age(x.at),x.k,x.heat,x.lv]),warm:[data.warmup?.live,data.warmup?.bar,data.warmup?.minutes],
 		genes:data.warmProfile?.warmGenes,scores,observed,samples,maps,last,skip:Object.keys(p.skip).map(Number),
@@ -12657,6 +12722,16 @@ function thermalProgress(data,shape,genes){
 	const state=Object.fromEntries(keys.map(k=>[k,[initial[k].level,Number(initial[k].xp)||0,0]]));
 	const active=Object.fromEntries(keys.map(k=>[k,{...initial[k]}]));
 	const first=keys.map(k=>spEtMappedLevel(spEffectiveLevelOf(initial[k])));
+	const topFirst=Math.max(...first,1);
+	// Estimate fallback XP/sec for freshly-Prestiged lagging physical skills (e.g. Stamina P4·U0) whose pre-Prestige medGains were 0.
+	const reboundXps={};
+	for(let i=0;i<keys.length;i++){
+		const k=keys[i],skObj=initial[k];
+		if((Number(skObj?.prestige||0)>0 || topFirst>=75) && first[i]<topFirst-15){
+			const rates=(data.rankings?.[k]||[]).filter(x=>!x.outdated&&x.medXp>0&&x.effDur>0).map(x=>x.medXp/x.effDur);
+			reboundXps[k]=rates.length ? median(rates)*0.45 : (spXpForLevel(Math.max(12,Number(skObj?.level||1)))*0.07)/120;
+		}
+	}
 	let signature="",revision=0,drift=0;
 	function update(minutes){
 		const warm=spWarmthAt(minutes,shape.curve), fatigue=spFatigueOf(minutes);
@@ -12678,7 +12753,11 @@ function thermalProgress(data,shape,genes){
 	function advance(c,minutes){
 		const factor=spXpKept(spFatigueOf(minutes));
 		for(const k of keys){
-			const amount=(k===c.sk?c.xp:Number(c.it.medGains?.[k]||0))*factor;
+			let rawAmt=k===c.sk?c.xp:Number(c.it.medGains?.[k]||0);
+			if(!(rawAmt>0) && reboundXps[k]>0 && state[k][0]<85 && (c.share>0.18 || c.rate>=0.90)){
+				rawAmt=reboundXps[k]*c.sec;
+			}
+			const amount=rawAmt*factor;
 			if(amount>0&&Number.isFinite(amount))advanceHeld(state[k],amount);
 		}
 	}
@@ -12722,19 +12801,20 @@ function densityWeight(it, rate, sec, cap) {
 // One decision per play. Compress consecutive copies only after the trajectory is known.
 function choosePlay(pool,m,left,target,tail,least,spent,reachableCount,index,novel,
 	guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
-	bandLo=lo,bandHi=hi,seamAim=start,coldRecover=false) {
+	bandLo=lo,bandHi=hi,seamAim=start,coldRecover=false,relaxCap=false) {
 	let best, bestScore = -Infinity;
 	const endgame = finals !== null;
 	const lead=restMinutes(m, LEAD_SEC/60,shape,genes);
 	const inBand=m>=bandLo && m<=bandHi, seam=seamAim>=bandLo && seamAim<=bandHi;
 	const bandSpan=Math.max(1,bandHi-bandLo);
-	const wallBuf=Math.min(9,bandSpan*0.15);
-	const deadRadius=inBand ? Math.max(0,(1-0.75*tail)*bandSpan*0.36) : 0;
+	const loWallBuf=Math.min(16,bandSpan*0.26), hiWallBuf=Math.min(9,bandSpan*0.15);
+	const deadRadius=inBand ? Math.max(0,(1-0.75*tail)*bandSpan*0.32) : 0;
 	// Allow free fluctuation inside the [43%, 57%] deadzone so more maps compete on XP & variety; tighten only near walls/seam or outside band.
 	const coef=inBand ? (0.004 + tail * 0.09) : 0.42;
 	const same=reachableCount===1;
 	for (const c of pool) {
-		if (c.slot.used>=c.slot.cap || c.slot.tried || (index && c.dur>left*2)) continue;
+		const capHit = !relaxCap ? c.slot.used>=c.slot.cap : (c.drift<=0 || c.slot.used>=Math.max(c.slot.cap*3, 24));
+		if (capHit || c.slot.tried || (index && c.dur>left*2)) continue;
 		if(c.it.explore && (endgame || c.slot.used || !inBand || c.dur>quota.seconds ||
 			quota.last>=index-1 || quota.n+1>.15*(index+1)))continue;
 		const settled=clamp((c.intro===LEAD_SEC?lead:restMinutes(m,c.intro/60,shape,genes))+c.change,0,SP_STRAIN_CAP);
@@ -12764,7 +12844,9 @@ function choosePlay(pool,m,left,target,tail,least,spent,reachableCount,index,nov
 		if(c.it.explore)score+=balance*(c.it.explore===quota.type?1.9:1.2);
 		else score/=1+(c.immune?.022:.048)*c.slot.used;
 		if (guard) {
-			const wallEdge = Math.max(0, bandLo + wallBuf - nextMin, settled - (bandHi - wallBuf));
+			const loEdge = Math.max(0, bandLo + loWallBuf - nextMin);
+			const hiEdge = Math.max(0, settled - (bandHi - hiWallBuf));
+			const wallEdge = loEdge + hiEdge;
 			// Prevent multi-lap downward cold drift near the loop seam while leaving a comfortable seam tolerance window.
 			const remainingPlays = Math.max(0, (left - c.dur) / typical);
 			if (seam && remainingPlays < 12) {
@@ -12772,9 +12854,9 @@ function choosePlay(pool,m,left,target,tail,least,spent,reachableCount,index,nov
 				const hotErr = Math.max(0, nextMin - (seamAim + 3.5));
 				score -= (coldErr * 0.58 + hotErr * 0.36) / (1 + remainingPlays * 0.22);
 			}
-			score -= freeDist * coef + wallEdge * 0.055;
+			score -= freeDist * coef + loEdge * 0.065 + hiEdge * 0.050;
 			if (inBand && c.dur < left && wallEdge > 0 && Math.abs(nextMin - m) > 0.5) {
-				if ((nextMin < bandLo + wallBuf && nextMin < m) || (settled > bandHi - wallBuf && nextMin > m)) score -= 0.10;
+				if ((loEdge > 0 && nextMin < m) || (hiEdge > 0 && nextMin > m)) score -= 0.10;
 			}
 		}
 		if (score > bestScore) { best = c; bestScore = score; }
@@ -12799,12 +12881,20 @@ function buildOptimalSchedule(data, config) {
 	const projected=[speed?.level||0,Number(speed?.xp)||0,0];
 	let projectedCap=capNps;
 	const genes = data.warmProfile?.warmGenes || {};
-	const shape = data.warmProfile?.shape || spWarmShape(data.skillDetails?.stamina?.upgrades || 0, genes);
+	const stamObj = data.skillDetails?.stamina;
+	const stamU = Math.max(0, Number(stamObj?.upgrades ?? data.warmProfile?.staminaUpgrades ?? 0));
+	const stamP = Math.max(0, Number(stamObj?.prestige ?? 0));
+	const stamLv = Number(stamObj?.level ?? 100);
+	// High-P + low-U (freshly Prestiged Stamina) has a narrow [lo, hi] minute window AND rebounds levels rapidly mid-session.
+	const stamRebounding = stamP > 0 && (stamU <= Math.min(3, stamP) || stamLv < 78);
+	const shape = data.warmProfile?.shape || spWarmShape(stamU, genes);
 	const { peakFrom: lo, peakTo: hi } = shape;
 	const peakSpan = Math.max(1, hi - lo);
-	// Lock hard inner safety rails at [43%, 57%] of the bar (15% inset inside [40%, 60%) Peak) while allowing free fluctuation inside.
-	const lockPad = Math.min(0.15 * peakSpan, Math.max(0, (peakSpan - 12) / 2));
-	const guardLo = lo + lockPad, guardHi = hi - lockPad, guardSpan = Math.max(1, guardHi - guardLo);
+	// Raise lower safety rail slightly when Stamina is at narrow U0–U2 / rebounding after Prestige; keep 57% upper rail open.
+	const floorRatio = stamRebounding ? 0.22 : (stamU <= 2 ? 0.18 : 0.15);
+	const floorPad = Math.min(floorRatio * peakSpan, Math.max(0, (peakSpan - 16) / 2));
+	const ceilPad = Math.min(0.15 * peakSpan, Math.max(0, (peakSpan - 16) / 2));
+	const guardLo = lo + floorPad, guardHi = hi - ceilPad, guardSpan = Math.max(1, guardHi - guardLo);
 	const live = data.warmup?.live && Number.isFinite(data.warmup.minutes);
 	const center = (shape.curve.warm + shape.curve.peakEnd) / 2;
 	const start = live ? clamp(data.warmup.minutes, 0, SP_STRAIN_CAP) : center;
@@ -12815,19 +12905,32 @@ function buildOptimalSchedule(data, config) {
 	const outDir = start > guardHi ? 1 : start < guardLo ? -1 : 0;
 	const recovering = Boolean(guard && outDir);
 	const safeLo = guardLo + 0.16 * guardSpan, safeHi = guardHi - 0.16 * guardSpan;
-	let aim, lapFloor = guardLo, lapCeiling = guardHi, cruise = center;
+	const minOpenSpan = Math.max(24, 0.58 * guardSpan);
+	let aim, lapFloor = guardLo, lapCeiling = guardHi, cruise = center + (stamRebounding ? 0.08 * guardSpan : 0);
 	if (outDir < 0) {
-		const recLaps = Math.min(Math.max(1, laps), 3);
-		const maxStep = Math.max(4, (guardHi - 4 - start) / recLaps);
-		aim = laps === 1 ? center : clamp(start + maxStep, Math.min(guardLo + 4, center), center);
-		lapCeiling = laps === 1 ? guardHi : clamp(guardHi - (recLaps - 1) * Math.max(0, aim - start), Math.max(guardLo + 8, aim + 4), guardHi);
-		cruise = (Math.max(guardLo + 4, aim) + lapCeiling) / 2;
+		if (start < lo) {
+			// True Cold / Warming-Up start (<40%): never crush lapCeiling down to 44.5%! Climb decisively into Peak belly [48%–55%].
+			aim = clamp(cruise, safeLo, safeHi);
+			lapCeiling = guardHi;
+		} else {
+			// Mild low-Peak start (40%–43%): gentle multi-lap step while guaranteeing >=58% of [guardLo, guardHi] remains open.
+			const recLaps = Math.min(Math.max(1, laps), 3);
+			const maxStep = Math.max(4, (guardHi - 4 - start) / recLaps);
+			aim = laps === 1 ? cruise : clamp(start + maxStep, safeLo, cruise);
+			lapCeiling = laps === 1 ? guardHi : clamp(guardHi - (recLaps - 1) * Math.max(0, aim - start), Math.min(guardHi, guardLo + minOpenSpan), guardHi);
+			cruise = (Math.max(safeLo, aim) + lapCeiling) / 2;
+		}
 	} else if (outDir > 0) {
-		const recLaps = Math.min(Math.max(1, laps), 3);
-		const maxDrop = Math.max(4, (start - (guardLo + 4)) / recLaps);
-		aim = laps === 1 ? center : clamp(start - maxDrop, center, Math.max(guardHi - 4, center));
-		lapFloor = laps === 1 ? guardLo : clamp(guardLo + (recLaps - 1) * Math.max(0, start - aim), guardLo, Math.min(guardHi - 8, aim - 4));
-		cruise = (lapFloor + Math.min(guardHi - 4, aim)) / 2;
+		if (start >= hi) {
+			aim = clamp(center, safeLo, safeHi);
+			lapFloor = guardLo;
+		} else {
+			const recLaps = Math.min(Math.max(1, laps), 3);
+			const maxDrop = Math.max(4, (start - (guardLo + 4)) / recLaps);
+			aim = laps === 1 ? center : clamp(start - maxDrop, center, safeHi);
+			lapFloor = laps === 1 ? guardLo : clamp(guardLo + (recLaps - 1) * Math.max(0, start - aim), guardLo, Math.max(guardLo, guardHi - minOpenSpan));
+			cruise = (lapFloor + Math.min(safeHi, aim)) / 2;
+		}
 	} else {
 		const maxNudge = 6 / effLaps;
 		aim = laps === 1 ? clamp(start, safeLo, safeHi)
@@ -12877,14 +12980,43 @@ function buildOptimalSchedule(data, config) {
 
 	const banLookup = frontBanLookup(data.characterId);
 	const memEffLv = spEffectiveLevelOf(data.skillDetails?.memory) || 0;
-	const coldCharSkills = data.passStats?.charSkills ? Object.fromEntries(
-		Object.entries(data.passStats.charSkills).map(([k2, v]) => {
-			if (!v || !spIsPhysicalSkill("mania7k", k2)) return [k2, v];
-			const baseLv = Number(v.xp_level ?? v.level ?? 1);
-			const coldLv = Math.max(1, baseLv - 7);
-			return [k2, { ...v, level: Math.min(Number(v.level ?? coldLv), coldLv), xp_level: coldLv, xp: "0" }];
+	// Normalize charSkills to numeric mapped levels (handles both real numeric passStats.charSkills & mock skill objects!).
+	const normCharSkills = data.passStats?.charSkills ? Object.fromEntries(
+		Object.entries(data.passStats.charSkills).map(([k2, v]) => [
+			k2,
+			typeof v === "number" && Number.isFinite(v) ? v : (v && typeof v === "object" && Number.isFinite(v.level) ? spEtMappedLevel(spEffectiveLevelOf(v)) : 70),
+		])
+	) : null;
+	const coldCharSkills = normCharSkills ? Object.fromEntries(
+		Object.entries(normCharSkills).map(([k2, numLv]) => [
+			k2,
+			spIsPhysicalSkill("mania7k", k2) ? Math.max(1, Math.min(numLv * 0.86, numLv - 7)) : numLv,
+		])
+	) : null;
+	const physMappedNow = SP_PHYSICAL_SKILLS.mania7k.map(k2 => normCharSkills?.[k2] ?? (Number.isFinite(data.skillDetails?.[k2]?.level) ? spEtMappedLevel(spEffectiveLevelOf(data.skillDetails[k2])) : 0));
+	const topPhysMapped = Math.max(...physMappedNow, 0);
+	const hasLaggingPhys = SP_PHYSICAL_SKILLS.mania7k.some((k2, idx) => (Number(data.skillDetails?.[k2]?.prestige || 0) > 0 || topPhysMapped >= 75) && physMappedNow[idx] > 0 && physMappedNow[idx] < topPhysMapped - 18);
+	const reboundedSkills = hasLaggingPhys && data.skillDetails ? Object.fromEntries(
+		Object.entries(data.skillDetails).map(([k2, v]) => {
+			if (!v || !spIsPhysicalSkill("mania7k", k2) || !Number.isFinite(v.level)) return [k2, v];
+			const mLv = spEtMappedLevel(spEffectiveLevelOf(v));
+			if (mLv >= topPhysMapped - 18) return [k2, v];
+			const midLv = Math.min(92, Math.round((Number(v.level) + Math.min(95, topPhysMapped - 8)) * 0.5));
+			return [k2, { ...v, level: Math.max(Number(v.level), midLv), xp_level: Math.max(Number(v.xp_level ?? v.level), midLv) }];
 		})
 	) : null;
+	const allowHrInPlan = chosen.includes("accuracy");
+	const simGateCache = new Map(), coldSimCache = new Map();
+	const evalSimPass = (chart, r, mStr, coldMode = false) => {
+		if (!chart?.slices?.length || !(coldMode ? coldCharSkills : normCharSkills)) return null;
+		const bag = coldMode ? coldSimCache : simGateCache;
+		const ck = `${chart.heads?.length || 0}|${chart.slices.length}|${r}|${mStr}|${chart.hp}|${chart.maxSimulHold}`;
+		const key = `${r}|${mStr}|${ck}`;
+		if (bag.has(key)) return bag.get(key);
+		const res = simulateChartPass(chart, r, mStr, coldMode ? coldCharSkills : normCharSkills, data.passStats?.empCaps, coldMode ? 5 : 7);
+		bag.set(key, res);
+		return res;
+	};
 	// Filter BEFORE deduplicating maps. A legal run of the same map must survive.
 	for (const sk of [...chosen, ...data.skills.filter(k => !chosen.includes(k))]) {
 		const primary = chosen.includes(sk);
@@ -12897,6 +13029,8 @@ function buildOptimalSchedule(data, config) {
 			const mods = normalizeMods(it.rawMods ?? it.mods);
 			if (it.outdated || !((it.plays >= 1 || it.explore) && xp > 0 && Number.isFinite(xp) && it.effDur > 0)
 				|| mods.includes("NF") || !(it.rate > 0)) continue;
+			// HR gives +10% XP ONLY to Accuracy in 7K while multiplying HP×1.4 & OD×1.4; block unnecessary HR fail-bombs in Peak AFK!
+			if (guard && mods.includes("HR") && (!allowHrInPlan || sk !== "accuracy" || (Number(it.avgAcc) > 0 && Number(it.avgAcc) < 97.6))) continue;
 			const rate = legalRate(it.rate, steps);
 			const changed = rate !== it.rate;
 			if (changed) locked.add(sampleKey(it.bid, it.rate, mods));
@@ -12917,7 +13051,10 @@ function buildOptimalSchedule(data, config) {
 				: it.strainShare;
 			const chart=chartCache.get(+it.bid);
 			const modeled=chart?.heads ? physicalEstimate(it.bid,rate,data.skillDetails,true):null;
-			const prior=modeled ? clamp(modeled.share+(changed?0:it.shift||0),0,1):estimate;
+			// Discount transitory heat coming solely from a freshly-Prestiged low-level skill (e.g. Stamina U0 vs Speed 104).
+			const rebModeled = modeled && reboundedSkills ? physicalEstimate(it.bid, rate, reboundedSkills, true) : null;
+			const effModelShare = modeled ? (rebModeled && rebModeled.share < modeled.share ? modeled.share * 0.62 + rebModeled.share * 0.38 : modeled.share) : null;
+			const prior=modeled ? clamp(effModelShare+(changed?0:it.shift||0),0,1):estimate;
 			const hadAnchor = rawKnown != null && Number.isFinite(prefs.strainLv?.[k]);
 			const known = rawKnown != null ? resolveStrengthAdjustedStrain(data, k, rawKnown, modeled, prior, curPhysAvg, prefs) : null;
 			if (rawKnown != null && !hadAnchor && curPhysAvg > 0) prefsDirty = true;
@@ -12931,13 +13068,18 @@ function buildOptimalSchedule(data, config) {
 			const share = isMeasured ? rawShare : clamp(rawShare - coldMargin, 0, 1);
 			const quality=data.passStats?.quality?.get(k);
 			const past=data.passStats?.comboPassStats?.get(k);
-			if(chart?.heads && data.passStats?.charSkills && !it.explore &&
-				(quality?.stage==="earlier" || changed || (modeled && modeled.over>.08)) &&
-				simulateChartPass(chart,rate,mods,data.passStats.charSkills,data.passStats.empCaps,5)?.status!=="pass")continue;
 			const recentFails2 = past?.recent?.length >= 2 && past.recent.slice(-2).every(x => x === false);
 			const onlyFail = past?.recent?.length === 1 && past.recent[0] === false && !(past.pass > 0);
-			if(recentFails2 || onlyFail || (past?.fail>=2 && past.fail>=past.pass) ||
-				(changed && !past?.pass && rate>it.rate && chart?.slices && simulateChartPass(chart,rate,mods,data.passStats.charSkills,data.passStats.empCaps,5)?.status!=="pass"))continue;
+			const highFailRatio = past?.fail >= 1 && (past.pass || 0) < past.fail * (guard ? 3 : 1);
+			const scrapedRisky = guard && Number(it.avgAcc) > 0 && Number(it.avgAcc) < 91.2 && Number(it.avgMiss) >= 38;
+			if (recentFails2 || onlyFail || highFailRatio || scrapedRisky) continue;
+			// Always run full .osu survival check (covering Independence multi-hold, 3K+ chords, Jack bursts & HR HP×1.4) so 9/100 traps never enter!
+			if (chart?.slices?.length && normCharSkills && !it.explore) {
+				const sim = evalSimPass(chart, rate, mods, false);
+				const provenClean = !changed && past?.pass >= 5 && !(past?.fail > 0) && Number(it.avgAcc) >= 96.0 && !mods.includes("HR");
+				const minPassPct = mods.includes("HR") ? 90 : (provenClean ? 68 : 80);
+				if (sim && sim.passRatePct < minPassPct) continue;
+			}
 			const change = heatRate(share,genes)*active/60;
 			const drift = change - (delay + intro) / 60;
 			// Mindblock only affects XP, never strain heat; give pure off-target thermal helpers enough headroom so Acc/Focus runs never starve of warmers.
@@ -12974,10 +13116,10 @@ function buildOptimalSchedule(data, config) {
 			if (c.drift > 0) {
 				const chart = chartCache.get(+c.it.bid);
 				const past = data.passStats?.comboPassStats?.get(c.k);
-				const cleanHist = !(past?.fail > 0 && (past.pass || 0) < past.fail * 3) && (!(Number(c.it.avgAcc) > 0) || Number(c.it.avgAcc) >= 94.0);
+				const cleanHist = !(past?.fail > 0 && (past.pass || 0) < past.fail * 4) && (!(Number(c.it.avgAcc) > 0) || Number(c.it.avgAcc) >= 94.0) && !c.mods.includes("HR");
 				const overOk = !(c.model && c.model.over > 0.045);
-				const simOk = !chart?.heads || !coldCharSkills || c.it.explore ||
-					simulateChartPass(chart, c.rate, c.mods, coldCharSkills, data.passStats?.empCaps, 3)?.status === "pass";
+				const coldSim = chart?.slices?.length && coldCharSkills && !c.it.explore ? evalSimPass(chart, c.rate, c.mods, true) : null;
+				const simOk = !coldSim || coldSim.passRatePct >= 86;
 				c.coldSafe = Boolean(cleanHist && overOk && simOk);
 			} else {
 				c.coldSafe = true;
@@ -13015,6 +13157,8 @@ function buildOptimalSchedule(data, config) {
 
 	let m = start, total = 0, min = start, max = start, cold = 0, hot = 0;
 	let adjusted = 0, learned = 0, paddedImmuneSec = 0, paddedImmuneRuns = 0;
+	const bellyEntry = clamp(center, guardLo + 0.35 * guardSpan, guardHi - 0.25 * guardSpan);
+	let reachedBelly = !guard || start >= guardLo;
 	// Constant chart contribution is computed once per candidate, not once per trial.
 	const transition = (from,c) => {
 		const settled=clamp(restMinutes(from,c.intro/60,shape,genes)+c.change,0,SP_STRAIN_CAP);
@@ -13071,7 +13215,7 @@ function buildOptimalSchedule(data, config) {
 			}
 		}
 		for (const s of chosen) expectedBySkill[s] += s === sk ? xp : gain(s, Number(it.medGains?.[s] || 0));
-		if (c.primary) spent[sk] += dur;
+		if (c.primary) spent[sk] += reachedBelly ? dur : dur * 0.25;
 		else {
 			expectedBySkill[sk] = (expectedBySkill[sk] || 0) + xp;
 			if (c.immune) { paddedImmuneSec += dur; paddedImmuneRuns++; }
@@ -13096,6 +13240,7 @@ function buildOptimalSchedule(data, config) {
 		e.decay = e.expXp / (c.xp * e.repeat);
 		e.deltaMin += t.deltaMin;
 		e.simMin = m = t.nextMin;
+		if (!reachedBelly && m >= bellyEntry) reachedBelly = true;
 		e.simBar = shape.barAt(m);
 		min = Math.min(min, m);
 		max = Math.max(max, t.settled);
@@ -13126,17 +13271,21 @@ function buildOptimalSchedule(data, config) {
 		const finals=endgame?[]:null;
 		quota.seconds=(.15*total-quota.sec)/.85;
 		progress?.update(m);
-		const needColdSafe = guard && m < guardLo;
+		const stepFloor = !reachedBelly ? bellyEntry : lapFloor;
+		const needColdSafe = guard && (!reachedBelly || m < guardLo);
 		const selectNext=()=>
 			choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
 				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
-				lapFloor,lapCeiling,aim,needColdSafe) ||
-			(needColdSafe ? choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
-				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
-				lapFloor,lapCeiling,aim,false) : null) ||
+				stepFloor,lapCeiling,aim,needColdSafe,false) ||
 			(guard ? choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
 				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
-				lo,hi-0.05,aim,false) : null);
+				stepFloor,lapCeiling,aim,needColdSafe,true) : null) ||
+			(needColdSafe ? choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
+				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
+				lapFloor,lapCeiling,aim,false,true) : null) ||
+			(guard ? choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
+				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
+				lo,hi-0.05,aim,false,true) : null);
 		// Re-evaluate the best option and retry if its thermal contribution changed.
 		if(endgame && progress)for(const c of pool)if(canAdd(c))progress.refresh(c);
 		let candidate=selectNext();
@@ -13253,6 +13402,7 @@ function buildOptimalSchedule(data, config) {
 			for (const sk of Object.keys(expectedBySkill)) expectedBySkill[sk] = 0;
 			for (const sk of chosen) spent[sk] = 0;
 			m = min = max = start;
+			reachedBelly = !guard || start >= guardLo;
 			total = cold = hot = adjusted = learned = paddedImmuneSec = paddedImmuneRuns = 0;
 			for (const c of selected) {
 				while (recent.length && recent[0].at < now + total * 1000 - DAY_MS) dropOldest();
@@ -15919,7 +16069,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h(Brand7Key, null),
 				h("strong", { style: { fontSize: "14px" } }, "SKILLPILOT · CHRONO-7 战术航电指南"),
-				h("span", { className: "badge badge-new" }, "v3.2.0"),
+				h("span", { className: "badge badge-new" }, "v3.2.1"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -15982,6 +16132,41 @@ function ActionNoticeToast({ notice, pos, onDismiss }) {
 	);
 }
 
+const _bpPushRecsCache = new Map();
+function spPushRecsSignature(data, bpLimit, minPassProb, accTier, chartVersion, frontRev) {
+	if (!data?.ppData || !data?.passStats) return "";
+	const skSig = (data.skills || SKILLS_7K).map((k) => {
+		const s = data.skillDetails?.[k];
+		return s ? `${s.prestige || 0}.${s.upgrades || 0}.${s.level || 0}` : "0";
+	}).join(",");
+	return [
+		data.characterId || 0,
+		data.totalPlays || 0,
+		Math.round((data.ppData.wpp200 || 0) * 100),
+		Math.round((data.passStats.safeSr || 0) * 100),
+		bpLimit,
+		minPassProb,
+		accTier,
+		chartVersion || 0,
+		frontRev || 0,
+		skSig,
+	].join("|");
+}
+function spGetCachedPushRecs(sig) {
+	return sig ? (_bpPushRecsCache.get(sig) || null) : null;
+}
+function spComputeAndCachePushRecs(sig, data, opts) {
+	const res = buildPushRecommendations(data, opts);
+	if (sig) {
+		if (_bpPushRecsCache.size >= 16) {
+			const oldest = _bpPushRecsCache.keys().next().value;
+			_bpPushRecsCache.delete(oldest);
+		}
+		_bpPushRecsCache.set(sig, res);
+	}
+	return res;
+}
+
 function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, onNotifyAction, onJumpTab }) {
 	const ppData = data?.ppData;
 	const [bpLimit, setBpLimit] = React.useState(100);
@@ -15995,10 +16180,27 @@ function BpPushTab({ data, host, chartVersion, chartStats, onPlaylistsChanged, o
 	const [savingPl, setSavingPl] = React.useState(false);
 	const [saveNote, setSaveNote] = React.useState(null);
 
-	const recs = React.useMemo(
-		() => buildPushRecommendations(data, { bpLimit, minPassProb, accTier }),
-		[data, bpLimit, minPassProb, accTier, chartVersion,frontRev],
-	);
+	const pushSig = spPushRecsSignature(data, bpLimit, minPassProb, accTier, chartVersion, frontRev);
+	const cachedRecs = spGetCachedPushRecs(pushSig);
+	const [asyncRecs, setAsyncRecs] = React.useState(() => cachedRecs || { ppPush: [], accPush: [] });
+
+	React.useEffect(() => {
+		if (!pushSig) return undefined;
+		const hit = spGetCachedPushRecs(pushSig);
+		if (hit) {
+			setAsyncRecs(hit);
+			return undefined;
+		}
+		let alive = true;
+		const timer = setTimeout(() => {
+			if (!alive) return;
+			const next = spComputeAndCachePushRecs(pushSig, data, { bpLimit, minPassProb, accTier });
+			if (alive) setAsyncRecs(next);
+		}, 12);
+		return () => { alive = false; clearTimeout(timer); };
+	}, [pushSig]);
+
+	const recs = cachedRecs || asyncRecs;
 
 	const batchSim = React.useMemo(() => {
 		if (!ppData?.bpList?.length) return { top5Delta: 0, top10Delta: 0, top5AccDelta: 0 };
@@ -16959,40 +17161,40 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 		}
 	};
 
-	// Auto-sync once when opening Skills tab if levels are still missing
+	// Subscribe directly to host.state changes while Progression tab is mounted + auto-sync fresh /me on mount (>6s stale)
 	React.useEffect(() => {
-		const hasAnyLv = skills.some((sk) => {
-			const a = apiProfile?.skills?.[sk];
-			const d = data?.skillDetails?.[sk];
-			return (a && (a.level > 0 || a.prestige > 0)) || (d && (d.level > 0 || d.prestige > 0));
+		if (typeof host?.state?.watch !== "function") return undefined;
+		let lastSig = "";
+		return host.state.watch(() => {
+			const m = spReadLiveStateSkillsMap(host);
+			const sig = skills.map((k) => {
+				const s = m.get(k);
+				return s ? `${s.prestige ?? ""}:${s.upgrades ?? ""}:${s.xp_level ?? s.level ?? ""}` : "";
+			}).join("|");
+			if (sig !== lastSig) {
+				lastSig = sig;
+				setLiveTick((v) => v + 1);
+			}
 		});
-		if (!hasAnyLv && !syncing) {
+	}, [host, skills]);
+
+	React.useEffect(() => {
+		const ageMs = Date.now() - Number(apiProfile?.fetchedAt || data?.liveProfile?.fetchedAt || 0);
+		if (ageMs > 6000 && !syncing) {
 			doSyncApi();
 		}
 	}, [data?.characterId, data?.ruleset]);
 
-	// Merge skill stats from live host.api.me / public /v1/ API / host.state / local SQLite (preserves Lv.0 post-prestige skills!)
+	// Merge skill stats from live host.state.skills / host.api.me / local SQLite (strictly xp_level-aware & freshness-ordered!)
 	const mergedSkills = React.useMemo(() => {
 		const out = {};
-		const stateChar = liveState?.character;
-		const stateSkArr = Array.isArray(stateChar?.skills) ? stateChar.skills : [];
-		const stateSkMap = new Map(stateSkArr.map((x) => [x?.name || x?.skill, x]));
+		const stateSkMap = spReadLiveStateSkillsMap(host);
 		for (const sk of skills) {
-			const apiS = apiProfile?.skills?.[sk];
-			const dbS = data?.skillDetails?.[sk] || {};
-			const stS = stateSkMap.get(sk);
-			const hasSt = stS && typeof stS === "object" && (typeof stS.upgrades === "number" || typeof stS.prestige === "number" || stS.level > 0);
-			const hasApi = apiS && typeof apiS.level === "number" && (apiS.level > 0 || apiS.prestige > 0 || apiS.xp > 0 || apiS.upgrades > 0);
-			const level = hasSt && typeof stS.level === "number" ? Number(stS.level) : (hasApi ? apiS.level : Number(dbS.level || 0));
-			const xp = hasSt && typeof stS.xp === "number" ? Number(stS.xp) : (hasApi ? Number(apiS.xp || 0) : Number(dbS.xp || 0));
-			const lifetimeXp = (hasSt && stS.lifetimeXp > 0) ? Number(stS.lifetimeXp) : ((apiS?.lifetimeXp > 0) ? Number(apiS.lifetimeXp) : Number(dbS.lifetimeXp || dbS.totalXp || 0));
-			const prestige = hasSt && typeof stS.prestige === "number" ? Number(stS.prestige) : (hasApi ? Number(apiS.prestige || 0) : Number(dbS.prestige || 0));
-			const upgrades = hasSt && typeof stS.upgrades === "number" ? Number(stS.upgrades) : (hasApi ? Number(apiS.upgrades || 0) : Number(dbS.upgrades || 0));
-			const overdrive = hasSt && typeof stS.overdrive === "number" ? Number(stS.overdrive) : (hasApi ? Number(apiS.overdrive || 0) : Number(dbS.overdrive || 0));
-			out[sk] = { skill: sk, level, xp, lifetimeXp, prestige, upgrades, overdrive };
+			const merged = spMergeFresherSkill(sk, apiProfile?.skills?.[sk], stateSkMap.get(sk), data?.skillDetails?.[sk] || {});
+			out[sk] = merged || { skill: sk, level: 0, xp: 0, lifetimeXp: 0, prestige: 0, upgrades: 0, overdrive: 0 };
 		}
 		return out;
-	}, [skills, data?.skillDetails, liveState, apiProfile]);
+	}, [host, skills, data?.skillDetails, liveState, apiProfile, liveTick]);
 
 	const activePlForEta = React.useMemo(
 		() => playlists.find((p) => String(p.id) === String(selPlId)) || playlists[0] || null,
@@ -17191,6 +17393,15 @@ function SkillsGenesTab({ data, host, liveWarmup, onFocusSkillPlanner, onProfile
 			return (a.etaH - b.etaH) || (b.rateH - a.rateH) || (b.level - a.level);
 		});
 	}, [skills, mergedSkills, goalMode, smartAlgo, activeGeneticsForSu, targetLvNum, paceInfo, data?.xpPace, skillThermalCtx]);
+
+	const hasPendingAction = etaRows.some((r) => r.su?.buyNow || r.canPrest);
+	React.useEffect(() => {
+		if (!hasPendingAction) return undefined;
+		const iv = setInterval(() => {
+			if (!document.hidden && !syncing) doSyncApi();
+		}, 9000);
+		return () => clearInterval(iv);
+	}, [hasPendingAction, syncing, data?.characterId]);
 
 	// Genes analysis (reads host.state.current().genes / genetics, with fallback to apiProfile.genetics)
 	const genesAnalysis = React.useMemo(() => {
@@ -19421,7 +19632,10 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 		if (data?.skills?.length && !data.skills.includes(activeSkill)) setActiveSkill(data.skills[0]);
 	}, [data, activeSkill]);
 
-	const top10Items = data ? getSortedTop10(data.rankings[activeSkill] || [], sortMode, dedupe, true) : [];
+	const top10Items = React.useMemo(
+		() => (data && deck === "radar" && radarSub === "top10" ? getSortedTop10(data.rankings[activeSkill] || [], sortMode, dedupe, true) : []),
+		[data?.rankings, deck, radarSub, activeSkill, sortMode, dedupe],
+	);
 	const wuBar = clamp((liveWarmup?.bar ?? data?.warmup?.bar) ?? 0.5, 0, 1);
 	const wu = warmupStageOf(wuBar);
 	const hudEnabledCnt = [refreshCfg?.hudJudgements, refreshCfg?.hudNowPlaying, refreshCfg?.hudNextLevel, refreshCfg?.hudThermalPace].filter(Boolean).length;
@@ -20344,12 +20558,32 @@ const toggle = () => {
 				if(open||anyHudActive())refreshNow({manual:true});
 			}
 			lastOverlay=st?.open;
-			// Instant zero-lag Speed upgrade / prestige watcher (handles both Array & Object host.state.skills!)
-			const spSt = spReadLiveStateSkillsMap(host).get("speed");
-			if (isClient7k && spSt && (typeof spSt.upgrades === "number" || typeof spSt.prestige === "number")) {
-				const sKey = `${Math.round(Number(spSt.prestige || 0))}:${Math.round(Number(spSt.upgrades || 0))}`;
+			// Instant zero-lag 9-skill Upgrade / Prestige / XP-level watcher (catches SmartUpgrades on LN/Jacks/etc. & manual upgrades!)
+			const liveMap = isClient7k ? spReadLiveStateSkillsMap(host) : null;
+			if (liveMap && liveMap.size > 0) {
+				const sKey = SKILLS_7K.map((k) => {
+					const s = liveMap.get(k);
+					if (!s) return "";
+					const lv = s.xp_level ?? s.xpLevel ?? s.level ?? "";
+					return `${k}:${s.prestige ?? ""}:${s.upgrades ?? ""}:${lv}`;
+				}).join("|");
 				if (lastSpeedGateKey && sKey !== lastSpeedGateKey) {
-					charApiCache.at = 0; // bust 30s cache immediately on upgrade/prestige
+					charApiCache.at = 0; // bust 30s /me cache immediately on any skill upgrade/prestige/level change
+					if (data?.skillDetails) {
+						const nextDetails = { ...data.skillDetails };
+						let patched = false;
+						for (const k of SKILLS_7K) {
+							const rawS = liveMap.get(k);
+							if (!rawS) continue;
+							const merged = spMergeFresherSkill(k, data.liveProfile?.skills?.[k], rawS, nextDetails[k]);
+							if (merged) { nextDetails[k] = merged; patched = true; }
+						}
+						if (patched) {
+							const charSkills = Object.fromEntries(Object.entries(nextDetails).map(([k, v]) => [k, spEtMappedLevel(spEffectiveLevelOf(v))]));
+							data = { ...data, skillDetails: nextDetails, passStats: { ...data.passStats, steps: speedSteps(nextDetails.speed), charSkills } };
+							if (open || anyHudActive()) render();
+						}
+					}
 					if (open) {
 						if (refreshTimer) clearTimeout(refreshTimer);
 						refreshTimer = setTimeout(() => { refreshNow({ manual: false, forceProfile: true }); }, 250);
@@ -20487,7 +20721,7 @@ if (refreshCfg.onPlayEnd) {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v3.2.0 ready — 7K Mania Exclusive · CHRONO-7 Flight Deck UI (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v3.2.1 ready — 7K Mania Exclusive · CHRONO-7 Flight Deck UI (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {
