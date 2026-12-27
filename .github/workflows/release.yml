@@ -34,8 +34,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Verify syntax, version consistency & safety rules
-        run: node scripts/verify.mjs
+      - name: Verify syntax, version consistency, safety & thermal rules
+        run: node scripts/verify.mjs && node scripts/thermal.mjs
 
       - name: Determine release version & trigger decision
         id: meta

@@ -26,15 +26,48 @@ const version = headMatch[1];
 const shortVer = version.split(".").slice(0, 2).join(".");
 
 const guideVerMatch = code.match(/className:\s*"badge badge-new"\s*},\s*"v(\d+\.\d+\.\d+)"/);
-if (guideVerMatch && guideVerMatch[1] !== version) {
+if (!guideVerMatch) {
+	console.error("[verify] Missing GuideModal version badge (`badge badge-new`)");
+	process.exit(1);
+}
+if (guideVerMatch[1] !== version) {
 	console.error(`[verify] Version mismatch: header=${version} vs GuideModal=v${guideVerMatch[1]}`);
 	process.exit(1);
 }
 
 const logVerMatch = code.match(/\[SkillPilot\]\s+v(\d+\.\d+\.\d+)\s+ready/);
-if (logVerMatch && logVerMatch[1] !== version) {
+if (!logVerMatch) {
+	console.error("[verify] Missing mount ready console.log version tag");
+	process.exit(1);
+}
+if (logVerMatch[1] !== version) {
 	console.error(`[verify] Version mismatch: header=${version} vs mount console.log=v${logVerMatch[1]}`);
 	process.exit(1);
+}
+
+const constVerMatch = code.match(/const\s+SP_CURRENT_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/);
+if (!constVerMatch || constVerMatch[1] !== version) {
+	console.error(`[verify] Version mismatch: header=${version} vs SP_CURRENT_VERSION=${constVerMatch?.[1] ?? "missing"}`);
+	process.exit(1);
+}
+
+const pkgPath = path.join(root, "package.json");
+if (fs.existsSync(pkgPath)) {
+	const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+	if (pkg.version && pkg.version !== version) {
+		console.error(`[verify] Version mismatch: header=${version} vs package.json=${pkg.version}`);
+		process.exit(1);
+	}
+}
+
+const readmePath = path.join(root, "README.md");
+if (fs.existsSync(readmePath)) {
+	const readme = fs.readFileSync(readmePath, "utf8");
+	const badgeMatch = readme.match(/release-v(\d+\.\d+\.\d+)-/);
+	if (badgeMatch && badgeMatch[1] !== version) {
+		console.error(`[verify] Version mismatch: header=${version} vs README.md badge=v${badgeMatch[1]}`);
+		process.exit(1);
+	}
 }
 
 const railVerRe = new RegExp(`·\\s*${shortVer.replace(".", "\\.")}`);

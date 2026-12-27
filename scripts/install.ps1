@@ -129,8 +129,10 @@ function Find-OssIdleAddonsDir {
 function Get-InstalledVersion([string]$TargetDir) {
 	$addonFile = Join-Path $TargetDir "addon.js"
 	if (-not (Test-Path $addonFile)) { return $null }
-	$firstLine = Get-Content -Path $addonFile -TotalCount 1 -ErrorAction SilentlyContinue
-	if ($firstLine -match 'SkillPilot\s+(\d+\.\d+\.\d+)') { return $Matches[1] }
+	$headLines = Get-Content -Path $addonFile -TotalCount 5 -ErrorAction SilentlyContinue
+	foreach ($ln in $headLines) {
+		if ($ln -match 'SkillPilot\s+(\d+\.\d+\.\d+)') { return $Matches[1] }
+	}
 	return "unknown"
 }
 
@@ -152,11 +154,17 @@ Write-Step "当前已装版本: $(if ($curVer) { "v$curVer" } else { '未安装'
 
 Write-Step "正在查询 GitHub Releases ($Channel 通道)..."
 $headers = @{ "User-Agent" = "SkillPilot-Updater/1.0"; "Accept" = "application/vnd.github+json" }
-$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=12" -Headers $headers -TimeoutSec 20
-$rel = if ($Channel -eq "prerelease") {
-	$releases | Where-Object { -not $_.draft } | Select-Object -First 1
+$rel = $null
+if ($Channel -eq "stable") {
+	try {
+		$rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers -TimeoutSec 20
+	} catch {
+		$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=30" -Headers $headers -TimeoutSec 20
+		$rel = $releases | Where-Object { -not $_.draft -and -not $_.prerelease } | Select-Object -First 1
+	}
 } else {
-	$releases | Where-Object { -not $_.draft -and -not $_.prerelease } | Select-Object -First 1
+	$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=12" -Headers $headers -TimeoutSec 20
+	$rel = $releases | Where-Object { -not $_.draft } | Select-Object -First 1
 }
 if (-not $rel) { throw "未在 $Channel 通道找到可用版本。" }
 
