@@ -1,4 +1,4 @@
-// SkillPilot 3.1.0 (7K Mania Exclusive · CHRONO-7 Flight Deck UI/UX Overhaul)
+// SkillPilot 3.2.0 (7K Mania Exclusive · CHRONO-7 Flight Deck UI/UX Overhaul)
 // Local revision of the 3.0.0 pre-release. Keep CHRONO-7 and the v3 XP ledger.
 // 7K planning, progression recovery and opt-in exploration. See README for limits.
 // Original project https://github.com/hinakayuki/oss-idle-SkillPilot
@@ -4204,7 +4204,7 @@ async function adaptReview(hist,anchors=[],valid=()=>true,tick=()=>{}){
   return out;
  };
  if(samples.length<5)return null;
- const result={version:'3.1.0',mode:'7K-NM-completed-MAE',tracked:samples.filter(r=>r.tracked).length,all:metrics(samples)};
+ const result={version:'3.2.0',mode:'7K-NM-completed-MAE',tracked:samples.filter(r=>r.tracked).length,all:metrics(samples)};
  // Never export a small cell, including one recoverable by subtracting the other cell.
  const map=metrics(samples.filter(r=>r.kind==='map')),rate=metrics(samples.filter(r=>r.kind==='rate'));
  if(map&&rate)Object.assign(result,{map,rate});
@@ -4677,7 +4677,7 @@ const PROGRESS_SNAP_KEY = "skillpilot:progress-snap:v1";
 const PREFS_KEY = "skillpilot:prefs:v1";
 const SP_UPDATE_CACHE_KEY = "skillpilot:update-check:v1";
 const SP_GITHUB_REPO = "hinakayuki/oss-idle-SkillPilot";
-const SP_CURRENT_VERSION = "3.1.0";
+const SP_CURRENT_VERSION = "3.2.0";
 const SP_UPDATE_TTL_MS = 12 * 60 * 60 * 1000;
 const SHARE_PREFIX = "SPPL1:";
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -9815,6 +9815,33 @@ const rows = await selectSql(
 	const allTopBids = new Set();
 	if (latestPlay) allTopBids.add(latestPlay.bid);
 
+	// Cross-map empirical post-era vs unanchored pre-era ratio prevents unplayed pre-Prestige maps from outranking live plays.
+	const empRatioBySkill = {};
+	for (const sk of skills) {
+		const bridgeRatios = [];
+		for (const bPlays of comboAllPlays.values()) {
+			const exNorm = [], legNorm = [];
+			for (const bp of bPlays.slice(-14)) {
+				const rv = Number(bp.gains?.[sk] || 0);
+				if (!(rv > 0)) continue;
+				const pr = xpProj.projectPlay(bp.scoreId, bp.playedAt, sk, rv);
+				if (!(pr.xp > 0)) continue;
+				const mf = sampleFactors.get(bp.scoreId) || 1;
+				(pr.exact ? exNorm : legNorm).push(pr.xp / mf);
+			}
+			if (exNorm.length >= 1 && legNorm.length >= 1) {
+				const lMed = median(legNorm);
+				if (lMed > 0) bridgeRatios.push(median(exNorm) / lMed);
+			}
+		}
+		empRatioBySkill[sk] = bridgeRatios.length ? clamp(median(bridgeRatios), 0.12, 1.35) : 1;
+	}
+	const projectEraPlay = (pObj, sKey) => {
+		const pr = xpProj.projectPlay(pObj.scoreId, pObj.playedAt, sKey, pObj.gains?.[sKey]);
+		const ratio = empRatioBySkill[sKey] ?? 1;
+		return { xp: !pr.exact && ratio !== 1 && pr.xp > 0 ? pr.xp * ratio : pr.xp, exact: pr.exact };
+	};
+
 	for (const sk of skills) {
 		const isImmune = immuneSet.has(sk);
 		const skCal = xpProj.calibBySkill[sk] || { curMult: 1, mode: "hist", legacyScale: 1 };
@@ -9833,7 +9860,7 @@ const rows = await selectSql(
 						histPeakXp = rawV;
 						peakGains = p.gains;
 					}
-					const pv = xpProj.projectPlay(p.scoreId, p.playedAt, sk, rawV).xp;
+					const pv = projectEraPlay(p, sk).xp;
 					if (pv >= peakXp) peakXp = pv;
 				}
 			}
@@ -9846,22 +9873,28 @@ const rows = await selectSql(
 
 			const recentPlays = plays.slice(-10);
 			let exactRecentCnt = 0;
+			const exactRecentXps = [];
 			const recentXps = recentPlays.map((p) => {
-				const pr = xpProj.projectPlay(p.scoreId, p.playedAt, sk, p.gains[sk]);
-				if (pr.exact && pr.xp > 0) exactRecentCnt++;
+				const pr = projectEraPlay(p, sk);
+				if (pr.exact) {
+					if (pr.xp > 0) exactRecentCnt++;
+					exactRecentXps.push(pr.xp);
+				}
 				return pr.xp;
 			});
-			const last3 = recentXps.slice(-3);
-			const last2 = recentXps.slice(-2);
-			// Quarantine maps that already hit the level-up 0-XP floor cliff (last 3 <= 0, or >=3 plays with last 2 already 0)
+			const eraXps = exactRecentCnt > 0 && exactRecentXps.length >= 1 ? exactRecentXps : recentXps;
+			const last3 = eraXps.slice(-3);
+			const last2 = eraXps.slice(-2);
+			// Quarantine maps that already hit the level-up 0-XP floor cliff within the active era
 			const outdated = (last3.length >= 3 && last3.every((v) => v <= 0))
-				|| (plays.length >= 3 && last2.length >= 2 && last2.every((v) => v <= 0));
+				|| (eraXps.length >= 3 && last2.length >= 2 && last2.every((v) => v <= 0));
 
-			const rawMedXp = median(recentXps);
+			const rawMedXp = median(eraXps);
 			const tailMeanXp = last3.length ? (last3.reduce((a, b) => a + Math.max(0, b), 0) / last3.length) : rawMedXp;
-			const tailDecaying = !outdated && recentXps.length >= 4 && rawMedXp > 0 && tailMeanXp < rawMedXp * 0.58;
+			// Only flag map-outgrown decay within homogeneous-era plays, never across a Prestige buff drop boundary
+			const tailDecaying = !outdated && eraXps.length >= 4 && rawMedXp > 0 && tailMeanXp < rawMedXp * 0.58;
 			const medXp = tailDecaying ? Math.max(1, Math.round(tailMeanXp * 0.7 + rawMedXp * 0.3)) : Math.round(rawMedXp);
-			const posRecent = recentXps.filter((v) => v > 0).sort((a, b) => a - b);
+			const posRecent = eraXps.filter((v) => v > 0).sort((a, b) => a - b);
 			const itemCalibMode = exactRecentCnt > 0 ? "live-exact" : skCal.mode;
 			let liveXpLo = medXp;
 			let liveXpHi = medXp;
@@ -9909,8 +9942,13 @@ const rows = await selectSql(
 			// Compute real-time projected per-skill median gains across recentPlays so Planner & ETA reflect live Prestige/Upgrade multipliers!
 			const medGains = {};
 			for (const sKey of skills) {
-				const arrS = recentPlays.map((p) => xpProj.projectPlay(p.scoreId, p.playedAt, sKey, p.gains?.[sKey]).xp);
-				const mVal = median(arrS);
+				const eraArr = [];
+				const allArr = recentPlays.map((p) => {
+					const pr = projectEraPlay(p, sKey);
+					if (pr.exact) eraArr.push(pr.xp);
+					return pr.xp;
+				});
+				const mVal = median(eraArr.some((v) => v > 0) ? eraArr : allArr);
 				if (mVal > 0) medGains[sKey] = Math.round(mVal);
 			}
 			const effSr = meta?.sr > 0 ? meta.sr * Math.pow(rate || 1, 0.85) : 0;
@@ -12354,17 +12392,181 @@ const scoutKey=id=>"skillpilot:scout:v1:7k:"+id;
 function scoutPrefs(id){
 	let prefs={};
 	try{prefs=JSON.parse(localStorage.getItem(scoutKey(id)))||{};}catch{}
-	return {skip:prefs.skip||{},cool:prefs.cool||{},last:prefs.last||null};
+	return {skip:prefs.skip||{},cool:prefs.cool||{},last:prefs.last||null,
+		dismissedAt:Number(prefs.dismissedAt||0),strainLv:prefs.strainLv||{}};
 }
 function excluded(prefs,bid){return prefs.skip[bid]===true || prefs.cool[bid]>Date.now();}
 function saveScout(id,prefs){
 	for(const k in prefs.cool)if(prefs.cool[k]<=Date.now())delete prefs.cool[k];
+	const keys=Object.keys(prefs.strainLv||{});
+	if(keys.length>600){for(const k of keys.slice(0,keys.length-500))delete prefs.strainLv[k];}
 	try{localStorage.setItem(scoutKey(id),JSON.stringify(prefs));return true;}catch{return false;}
 }
-function notePlaylist(data,entries,delay,scout=false){
+function spSkillMultOf(skObj){
+	if(!skObj)return 1;
+	if(Number(skObj.xpMultiplier)>0)return Number(skObj.xpMultiplier);
+	try{
+		const d=LocalMania?.skillXPMultiplier?.(Number(skObj.upgrades||0),Number(skObj.overdrive||0),Number(skObj.prestige||0));
+		const v=typeof d?.toNumber==="function"?d.toNumber():Number(d);
+		if(v>0&&Number.isFinite(v))return v;
+	}catch{}
+	return 1;
+}
+function spPhysAvgMapped(skillDetails){
+	const vals=SP_PHYSICAL_SKILLS.mania7k
+		.map(k=>skillDetails?.[k]&&Number.isFinite(skillDetails[k].level)?spEtMappedLevel(spEffectiveLevelOf(skillDetails[k])):null)
+		.filter(v=>v!=null);
+	return vals.length?vals.reduce((a,b)=>a+b,0)/vals.length:0;
+}
+function buildEraSnapshot(data,entries=[],planMeta=null){
+	const sd=data?.skillDetails||{};
+	const steps=speedSteps(sd.speed),minR=legalRate(0.1,steps),maxR=legalRate(3.0,steps);
+	const prestige={},upgrades={},mult={},mapped={};
+	for(const k of SKILLS_7K){
+		prestige[k]=Number(sd[k]?.prestige||0);
+		upgrades[k]=Number(sd[k]?.upgrades||0);
+		mult[k]=+spSkillMultOf(sd[k]).toFixed(4);
+		mapped[k]=sd[k]&&Number.isFinite(sd[k].level)?+spEtMappedLevel(spEffectiveLevelOf(sd[k])).toFixed(2):0;
+	}
+	const targets=planMeta?.targetSkills?.length
+		?[...planMeta.targetSkills]
+		:[...new Set(entries.filter(e=>!e.explore&&e.source&&(!e.skill||e.skill===e.source)).map(e=>e.source))];
+	const durMin=Math.max(1,(Number(planMeta?.totalSec)||entries.reduce((s,e)=>s+(Number(e.totalDur)||Number(e.effDur||120)*Number(e.repeat||1)),0))/60);
+	const expXpm={};
+	for(const sk of targets){
+		const tot=planMeta?.expectedBySkill?.[sk]??entries.filter(e=>e.source===sk).reduce((s,e)=>s+Number(e.expXp||0),0);
+		if(tot>0)expXpm[sk]=+(tot/durMin).toFixed(2);
+	}
+	return {staminaGear:Number(sd.stamina?.upgrades||0),minRate:minR,maxRate:maxR,
+		stepsCnt:Number.isFinite(steps)?steps:0,physAvg:+spPhysAvgMapped(sd).toFixed(2),memLv:mapped.memory||0,
+		prestige,upgrades,mult,mapped,targets,expXpm};
+}
+function resolveStrengthAdjustedStrain(data,k,known,modeled,prior,curPhysAvg,prefs){
+	if(known==null||!Number.isFinite(known))return null;
+	const bag=prefs?.strainLv;
+	const obsLv=bag&&Number.isFinite(bag[k])?Number(bag[k]):null;
+	if(obsLv==null){
+		if(bag&&curPhysAvg>0)bag[k]=+curPhysAvg.toFixed(2);
+		return known;
+	}
+	const dLv=curPhysAvg-obsLv;
+	if(dLv<2.0)return known;
+	const parts=String(k).split("|"),bid=Number(parts[0]),rate=Number(parts[1]||1);
+	const curMod=modeled||(chartCache.get(bid)?.heads&&data?.skillDetails?physicalEstimate(bid,rate,data.skillDetails,true):null);
+	if(curMod&&data?.skillDetails){
+		const obsSkills=Object.fromEntries(Object.entries(data.skillDetails).map(([sk,v])=>{
+			if(!v||!spIsPhysicalSkill("mania7k",sk))return [sk,v];
+			const baseLv=Number(v.xp_level??v.level??1),oldLv=Math.max(1,baseLv-dLv);
+			return [sk,{...v,level:Math.round(oldLv),xp_level:Math.round(oldLv)}];
+		}));
+		const oldMod=physicalEstimate(bid,rate,obsSkills,true);
+		if(oldMod&&oldMod.share>0.08){
+			const drop=Math.min(curMod.share-oldMod.share,-0.012*dLv*known);
+			return clamp(known+drop,0,1);
+		}
+	}
+	const w=Math.exp(-dLv/6);
+	return clamp(known*w+(Number.isFinite(prior)?prior:known*0.6)*(1-w),0,1);
+}
+function dismissPlaylistWatchdog(characterId){
+	const prefs=scoutPrefs(characterId);
+	if(prefs.last?.at){prefs.dismissedAt=prefs.last.at;saveScout(characterId,prefs);}
+}
+function evaluatePlaylistWatchdog(data){
+	const empty={active:false,severity:"ok",alerts:[],thermalShift:0};
+	if(!data?.characterId||!data?.skillDetails)return empty;
+	const prefs=scoutPrefs(data.characterId),last=prefs.last;
+	if(!last?.entries?.length||!last?.era||prefs.dismissedAt===last.at)return empty;
+	const era=last.era,sd=data.skillDetails,genes=data.warmProfile?.warmGenes||{};
+	const shape=data.warmProfile?.shape||spWarmShape(Number(sd.stamina?.upgrades||0),genes);
+	const steps=speedSteps(sd.speed),curMinR=legalRate(0.1,steps),curMaxR=legalRate(3.0,steps);
+	const curGear=Number(sd.stamina?.upgrades||0),curPhysAvg=spPhysAvgMapped(sd);
+	const curMemLv=sd.memory&&Number.isFinite(sd.memory.level)?spEtMappedLevel(spEffectiveLevelOf(sd.memory)):0;
+	const alerts=[];
+	let severity="ok",thermalShift=0;
+	const bump=lv=>{if(lv==="danger")severity="danger";else if(lv==="warn"&&severity!=="danger")severity="warn";else if(lv==="info"&&severity==="ok")severity="info";};
+	const watchSkills=[...new Set([...(era.targets||[]),"speed","stamina"])];
+	const prestiged=watchSkills.filter(k=>Number(sd[k]?.prestige||0)!==Number(era.prestige?.[k]||0));
+	const illegalCnt=last.entries.filter(e=>Math.abs(legalRate(Number(e[1]||1),steps)-Number(e[1]||1))>0.001).length;
+	const gearChanged=curGear!==Number(era.staminaGear||0);
+	if(prestiged.length||illegalCnt>0||gearChanged){
+		const parts=[];
+		if(prestiged.length)parts.push(`${prestiged.map(k=>SKILL_SHORT[k]?.[0]||k).join("/")} 已转生`);
+		if(illegalCnt>0)parts.push(`${illegalCnt} 首倍速超出当前解锁范围 (${curMinR.toFixed(2)}x–${curMaxR.toFixed(2)}x)`);
+		if(gearChanged)parts.push(`Stamina 档位变更 (U${era.staminaGear}→U${curGear}) 致温区位移`);
+		alerts.push({kind:"era-shift",level:"danger",text:`结构换代：${parts.join(" · ")}，建议立即重编覆盖`});
+		bump("danger");
+	}
+	const dPhys=curPhysAvg-Number(era.physAvg||curPhysAvg),dMem=curMemLv-Number(era.memLv||curMemLv);
+	const gapMin=(Number(last.delay??10)+LEAD_SEC)/60;
+	let warmersTotal=0,warmersCooled=0;
+	for(const e of last.entries){
+		const oldSh=Number(e[4]);
+		if(!Number.isFinite(oldSh)||heatRate(oldSh,genes)*2<=gapMin)continue;
+		warmersTotal++;
+		const mod=chartCache.get(Number(e[0]))?.heads?physicalEstimate(Number(e[0]),Number(e[1]||1),sd,true):null;
+		const estSh=mod?clamp(mod.share+(oldSh-mod.share)*Math.exp(-Math.max(0,dPhys)/4),0,1):clamp(oldSh-Math.max(0,dPhys)*0.014-Math.max(0,dMem)*0.003,0,1);
+		if(heatRate(estSh,genes)*2<=gapMin||oldSh-estSh>=0.065)warmersCooled++;
+	}
+	let driftPerHr=0;
+	const wu=data.warmup;
+	if(wu?.live&&Number.isFinite(wu.minutes)){
+		const barNow=Number.isFinite(wu.bar)?wu.bar:shape.barAt(wu.minutes);
+		const planMap=new Map(last.entries.map(e=>[sampleKey(e[0],e[1],e[2]||""),Number(e[4])]));
+		const rawRecent=(data.recentPlayLog||data.passStats?.historyRows||[]).filter(r=>Number(r.playedAt||r.at||0)>last.at);
+		const matched=rawRecent.filter(r=>planMap.has(r.k||sampleKey(r.bid,r.rate,r.mods||"")));
+		if(Number.isFinite(last.start)&&rawRecent.length>=4&&matched.length>=Math.ceil(rawRecent.length*0.6)&&(Date.now()-last.at)<18*3600000){
+			let simM=Number(last.start);
+			const asc=[...rawRecent].sort((a,b)=>Number(a.playedAt||a.at)-Number(b.playedAt||b.at));
+			if(asc.length<=35&&(Date.now()-last.at)<asc.length*380000){
+				for(const r of asc){
+					const rk=r.k||sampleKey(r.bid,r.rate,r.mods||"");
+					const sh=planMap.get(rk)??0.25;
+					const durS=Number(r.effDur||metaCache.get(Number(r.bid))?.dur||135)/Number(r.rate||1);
+					const settled=clamp(restMinutes(simM,LEAD_SEC/60,shape,genes)+heatRate(sh,genes)*Math.max(15,durS)/60,0,SP_STRAIN_CAP);
+					simM=restMinutes(settled,Number(last.delay??10)/60,shape,genes);
+				}
+				const elHr=Math.max(0.25,(Date.now()-last.at)/3600000);
+				driftPerHr=(wu.minutes-simM)/elHr;
+			}
+		}
+		if(barNow<0.415&&(matched.length>=2||(Date.now()-last.at)<12*3600000)){
+			alerts.push({kind:"thermal-low",level:"danger",text:`失温告警：当前热身已跌至 ${Math.round(barNow*100)}%（低于 43% 护栏），产热已不足维持 Peak`});
+			thermalShift=Math.min(thermalShift,-0.035);
+			bump("danger");
+		}
+	}
+	if(dPhys>=3.0||(warmersTotal>0&&warmersCooled>=Math.max(1,Math.ceil(warmersTotal*0.35)))||driftPerHr<-6.0){
+		const why=driftPerHr<-6.0?`实测温差偏冷 ${driftPerHr.toFixed(1)} min/h`:`物理均级提升 +${Math.max(0,dPhys).toFixed(1)} 致 ${warmersCooled}/${Math.max(1,warmersTotal)} 首暖手曲产热下移`;
+		alerts.push({kind:"strength-cool",level:"warn",text:`产热衰减：${why}，重编可自动补足升温曲`});
+		thermalShift=clamp(Math.min(thermalShift,(driftPerHr<-4?driftPerHr/180:0)-Math.max(0,dPhys)*0.007),-0.06,-0.015);
+		bump("warn");
+	}
+	for(const sk of (era.targets||[])){
+		const oldM=Number(era.mult?.[sk]||1),curM=spSkillMultOf(sd[sk]);
+		const ratio=oldM>0?curM/oldM:1;
+		const rMap=new Map((data.rankings?.[sk]||[]).map(it=>[sampleKey(it.bid,it.rate,it.rawMods??it.mods),it]));
+		let decayedCnt=0;
+		for(const e of last.entries){
+			const hit=rMap.get(sampleKey(e[0],e[1],e[2]||""));
+			if(hit&&(hit.outdated||hit.tailDecaying))decayedCnt++;
+		}
+		if(ratio<0.82){
+			alerts.push({kind:"xp-buff-drop",level:"info",text:`${SKILL_SHORT[sk]?.[0]||sk} XP 倍率回落（建单 ${oldM.toFixed(2)}x → 当前 ${curM.toFixed(2)}x，约 ${Math.round(ratio*100)}%）：系转生/重置后 Upgrade 与 Overdrive 未点满，榜单已按实时倍率折算`});
+			bump("info");
+		}else if(decayedCnt>0&&ratio>=0.90){
+			alerts.push({kind:"map-outgrown",level:"warn",text:`${SKILL_SHORT[sk]?.[0]||sk} 倍率未降，但歌单内 ${decayedCnt} 首旧图因等级提升出现基础 XP 衰减/触底，建议重编提星换图`});
+			bump("warn");
+		}
+	}
+	return {active:alerts.length>0,severity,alerts,thermalShift,builtAt:last.at};
+}
+function notePlaylist(data,entries,delay,scout=false,planMeta=null){
 	const prefs=scoutPrefs(data.characterId);
 	for(const e of entries)if(scout||e.explore)prefs.cool[e.bid]=Date.now()+3*DAY_MS;
-	prefs.last={at:Date.now(),delay,start:data.warmup?.minutes,entries:entries.map(e=>[e.bid,e.rate,e.mods,e.repeat,e.strainShare,e.explore])};
+	prefs.last={at:Date.now(),delay,start:data.warmup?.minutes,era:buildEraSnapshot(data,entries,planMeta),
+		entries:entries.map(e=>[e.bid,e.rate,e.mods,e.repeat,e.strainShare,e.explore])};
+	prefs.dismissedAt=0;
 	return saveScout(data.characterId,prefs);
 }
 function rotation(bid,day){
@@ -12405,7 +12607,7 @@ function calibrationData(data,shown=[]){
 		maps[bid]=[meta?.sr,meta?.dur,meta?.bpm,meta?.objects,chart?.p95Nps,chart?.peakColNps,chart?.peakJack1s,
 			chart?.lnRatio,chart?.maxSimulHold,chart?.svJumps,chart?.chord3Pct,chart?.chord4Pct,chart?.hp,chart?.od];
 	}
-	return {version:"3.1.0",mode:"mania7k",order:SKILLS_7K,skills:skillVector(data.skillDetails),
+	return {version:"3.2.0",mode:"mania7k",order:SKILLS_7K,skills:skillVector(data.skillDetails),
 		held:SKILLS_7K.map(k=>{const v=data.skillDetails[k];return [v?.level,v?.xp,v?.lifetimeXp];}),
 		delay:queueDelay(),timing:data.timing,thermal:(data.thermalRows||[]).map(x=>[age(x.at),x.k,x.heat,x.lv]),warm:[data.warmup?.live,data.warmup?.bar,data.warmup?.minutes],
 		genes:data.warmProfile?.warmGenes,scores,observed,samples,maps,last,skip:Object.keys(p.skip).map(Number),
@@ -12519,28 +12721,40 @@ function densityWeight(it, rate, sec, cap) {
 
 // One decision per play. Compress consecutive copies only after the trajectory is known.
 function choosePlay(pool,m,left,target,tail,least,spent,reachableCount,index,novel,
-	guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota) {
+	guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
+	bandLo=lo,bandHi=hi,seamAim=start,coldRecover=false) {
 	let best, bestScore = -Infinity;
 	const endgame = finals !== null;
 	const lead=restMinutes(m, LEAD_SEC/60,shape,genes);
-	const warm=m>=lo && m<hi, seam=start>=lo && start<hi;
-	const belly = warm && m >= lo + 12 && m <= hi - 12;
-	// Inside Peak belly prioritize XP yield; tighten centering smoothly toward boundaries and loop seam.
-	const coef=warm ? (belly ? (seam ? .007 : .04) : (seam ? .018 : .14)) + tail * .13 : .38;
+	const inBand=m>=bandLo && m<=bandHi, seam=seamAim>=bandLo && seamAim<=bandHi;
+	const bandSpan=Math.max(1,bandHi-bandLo);
+	const wallBuf=Math.min(9,bandSpan*0.15);
+	const deadRadius=inBand ? Math.max(0,(1-0.75*tail)*bandSpan*0.36) : 0;
+	// Allow free fluctuation inside the [43%, 57%] deadzone so more maps compete on XP & variety; tighten only near walls/seam or outside band.
+	const coef=inBand ? (0.004 + tail * 0.09) : 0.42;
 	const same=reachableCount===1;
 	for (const c of pool) {
 		if (c.slot.used>=c.slot.cap || c.slot.tried || (index && c.dur>left*2)) continue;
-		if(c.it.explore && (endgame || c.slot.used || !warm || c.dur>quota.seconds ||
+		if(c.it.explore && (endgame || c.slot.used || !inBand || c.dur>quota.seconds ||
 			quota.last>=index-1 || quota.n+1>.15*(index+1)))continue;
 		const settled=clamp((c.intro===LEAD_SEC?lead:restMinutes(m,c.intro/60,shape,genes))+c.change,0,SP_STRAIN_CAP);
 		const nextMin=genes.restRate?restMinutes(settled,gap,shape,genes):Math.max(0,settled-gap);
-		if (guard && (warm ? nextMin<lo || settled>=hi : m<lo ? nextMin<=m || settled>=hi : nextMin>=m || nextMin<lo)) continue;
-		if(c.it.explore && (nextMin<lo+6 || settled>hi-6))continue;
-		const dist = Math.abs(nextMin-target);
+		if (guard) {
+			if (inBand) {
+				if (nextMin<bandLo || settled>bandHi || settled>=hi) continue;
+			} else if (m<bandLo) {
+				if (nextMin<=m || settled>bandHi || settled>=hi || (coldRecover && !c.coldSafe)) continue;
+			} else {
+				if (nextMin>=m || nextMin<bandLo) continue;
+			}
+		}
+		if(c.it.explore && (nextMin<bandLo+4 || settled>bandHi-4))continue;
+		const freeDist = Math.max(0, Math.abs(nextMin-target) - deadRadius);
 		const age = index-c.slot.last;
 		const spacing = age === 1 ? (c.immune ? 0.36 : 0.20) : age === 2 ? (c.immune ? 0.72 : 0.55) : age === 3 ? (c.immune ? 0.88 : 0.80) : 1;
 		const novelty = !c.slot.used && novel ? 1.28 : 1;
-		const balance = c.primary ? same ? 1 : 1 / (1 + (spent[c.sk] - least) / 900) : (c.coHelp ? 0.24 : 0.16);
+		const helperBoost = !inBand && ((m<bandLo && c.drift>0) || (m>bandHi && c.drift<0)) ? 0.58 : (c.coHelp ? 0.26 : 0.17);
+		const balance = c.primary ? same ? 1 : 1 / (1 + (spent[c.sk] - least) / 900) : helperBoost * (c.drift > 0 && !c.coldSafe ? 0.45 : 1);
 		const xpWeight = c.immune ? 1 : mindMultipliers[c.slot.freq];
 		const unlockedLoad = c.load && projectedCap>capNps ?
 			1/(1+2*Math.max(0,c.load/projectedCap-1.1)**2)/c.density : 1;
@@ -12550,14 +12764,17 @@ function choosePlay(pool,m,left,target,tail,least,spent,reachableCount,index,nov
 		if(c.it.explore)score+=balance*(c.it.explore===quota.type?1.9:1.2);
 		else score/=1+(c.immune?.022:.048)*c.slot.used;
 		if (guard) {
-			const edge = Math.max(0, lo + 10 - nextMin, settled - hi + 10);
-			// A terminal offset accumulates every lap. Start returning while opposite maps remain.
+			const wallEdge = Math.max(0, bandLo + wallBuf - nextMin, settled - (bandHi - wallBuf));
+			// Prevent multi-lap downward cold drift near the loop seam while leaving a comfortable seam tolerance window.
 			const remainingPlays = Math.max(0, (left - c.dur) / typical);
-			if (seam && remainingPlays < 15) score -= Math.abs(nextMin - start) * 0.52 / (1 + remainingPlays * 0.2);
-			score -= dist * coef + edge * 0.19;
-			if (warm && c.dur < left && Math.abs((nextMin-m)) > 1) {
-				const sign = Math.sign((nextMin-m));
-				if ((sign > 0 && nextMin > target + 16) || (sign < 0 && nextMin < target - 16)) score -= 0.24;
+			if (seam && remainingPlays < 12) {
+				const coldErr = Math.max(0, seamAim - 2.5 - nextMin);
+				const hotErr = Math.max(0, nextMin - (seamAim + 3.5));
+				score -= (coldErr * 0.58 + hotErr * 0.36) / (1 + remainingPlays * 0.22);
+			}
+			score -= freeDist * coef + wallEdge * 0.055;
+			if (inBand && c.dur < left && wallEdge > 0 && Math.abs(nextMin - m) > 0.5) {
+				if ((nextMin < bandLo + wallBuf && nextMin < m) || (settled > bandHi - wallBuf && nextMin > m)) score -= 0.10;
 			}
 		}
 		if (score > bestScore) { best = c; bestScore = score; }
@@ -12584,21 +12801,40 @@ function buildOptimalSchedule(data, config) {
 	const genes = data.warmProfile?.warmGenes || {};
 	const shape = data.warmProfile?.shape || spWarmShape(data.skillDetails?.stamina?.upgrades || 0, genes);
 	const { peakFrom: lo, peakTo: hi } = shape;
+	const peakSpan = Math.max(1, hi - lo);
+	// Lock hard inner safety rails at [43%, 57%] of the bar (15% inset inside [40%, 60%) Peak) while allowing free fluctuation inside.
+	const lockPad = Math.min(0.15 * peakSpan, Math.max(0, (peakSpan - 12) / 2));
+	const guardLo = lo + lockPad, guardHi = hi - lockPad, guardSpan = Math.max(1, guardHi - guardLo);
 	const live = data.warmup?.live && Number.isFinite(data.warmup.minutes);
 	const center = (shape.curve.warm + shape.curve.peakEnd) / 2;
 	const start = live ? clamp(data.warmup.minutes, 0, SP_STRAIN_CAP) : center;
 	const inside = m => m >= lo && m < hi;
-	// An out-of-band start needs a one-time correction. If the queue loops,
-	// the next lap repeats that correction. Reserve room for its cumulative
-	// effect instead of bringing the first lap all the way to the centre.
-	const laps=Math.ceil(86400/budget);
-	const edge=start>=hi?1:start<lo?-1:0;
-	const excess=edge>0 ? start-hi : edge<0 ? lo-start:0;
-	const recovering=!!(guard && edge && laps>1);
-	const pad=clamp(((hi-lo)-excess*(laps-1))/(2*laps+1),2,12);
-	const aim = laps===1 ? center : recovering ? (edge>0?hi-pad:lo+pad) : clamp(start,lo+.1,hi-.1);
-	const reserve=clamp((excess+pad)*(laps-1)+pad,0,Math.max(0,hi-lo-20));
-	const cruise=recovering ? (edge>0 ? Math.max(center,(hi+lo+reserve)/2) : Math.min(center,(hi+lo-reserve)/2)) : center;
+	const inLock = m => m >= guardLo && m <= guardHi;
+	const laps = Math.ceil(86400 / budget);
+	const effLaps = Math.min(Math.max(1, laps), 6);
+	const outDir = start > guardHi ? 1 : start < guardLo ? -1 : 0;
+	const recovering = Boolean(guard && outDir);
+	const safeLo = guardLo + 0.16 * guardSpan, safeHi = guardHi - 0.16 * guardSpan;
+	let aim, lapFloor = guardLo, lapCeiling = guardHi, cruise = center;
+	if (outDir < 0) {
+		const recLaps = Math.min(Math.max(1, laps), 3);
+		const maxStep = Math.max(4, (guardHi - 4 - start) / recLaps);
+		aim = laps === 1 ? center : clamp(start + maxStep, Math.min(guardLo + 4, center), center);
+		lapCeiling = laps === 1 ? guardHi : clamp(guardHi - (recLaps - 1) * Math.max(0, aim - start), Math.max(guardLo + 8, aim + 4), guardHi);
+		cruise = (Math.max(guardLo + 4, aim) + lapCeiling) / 2;
+	} else if (outDir > 0) {
+		const recLaps = Math.min(Math.max(1, laps), 3);
+		const maxDrop = Math.max(4, (start - (guardLo + 4)) / recLaps);
+		aim = laps === 1 ? center : clamp(start - maxDrop, center, Math.max(guardHi - 4, center));
+		lapFloor = laps === 1 ? guardLo : clamp(guardLo + (recLaps - 1) * Math.max(0, start - aim), guardLo, Math.min(guardHi - 8, aim - 4));
+		cruise = (lapFloor + Math.min(guardHi - 4, aim)) / 2;
+	} else {
+		const maxNudge = 6 / effLaps;
+		aim = laps === 1 ? clamp(start, safeLo, safeHi)
+			: start < safeLo ? Math.min(safeLo, start + maxNudge)
+			: start > safeHi ? Math.max(safeHi, start - maxNudge)
+			: start;
+	}
 	const focusDrift = spFocusDriftModel(spGetFocusEffLevel("mania7k", data.skillDetails) ?? 0);
 	const focusHoldSec = focusDrift.driftHoldSec;
 	const skillMechMult = (sk, it, sec, mods) => {
@@ -12633,10 +12869,22 @@ function buildOptimalSchedule(data, config) {
 	const discoveries=config.explore && chosen.length ? discoveryRows(data,chosen,day):new Map();
 	const quota={n:0,sec:0,last:-2,type:"新图",seconds:0};
 	const prefs=scoutPrefs(data.characterId);
+	let prefsDirty = false;
+	const curPhysAvg = spPhysAvgMapped(data.skillDetails);
+	const wdShift = guard ? (evaluatePlaylistWatchdog(data).thermalShift || 0) : 0;
 	const initial = new Map();
 	for (const x of recent) initial.set(x.bid, (initial.get(x.bid) || 0) + 1);
 
 	const banLookup = frontBanLookup(data.characterId);
+	const memEffLv = spEffectiveLevelOf(data.skillDetails?.memory) || 0;
+	const coldCharSkills = data.passStats?.charSkills ? Object.fromEntries(
+		Object.entries(data.passStats.charSkills).map(([k2, v]) => {
+			if (!v || !spIsPhysicalSkill("mania7k", k2)) return [k2, v];
+			const baseLv = Number(v.xp_level ?? v.level ?? 1);
+			const coldLv = Math.max(1, baseLv - 7);
+			return [k2, { ...v, level: Math.min(Number(v.level ?? coldLv), coldLv), xp_level: coldLv, xp: "0" }];
+		})
+	) : null;
 	// Filter BEFORE deduplicating maps. A legal run of the same map must survive.
 	for (const sk of [...chosen, ...data.skills.filter(k => !chosen.includes(k))]) {
 		const primary = chosen.includes(sk);
@@ -12661,7 +12909,7 @@ function buildOptimalSchedule(data, config) {
 			const simulated = config.localReview?.get(k);
 			if(simulated?.avoid||frontBanned(banLookup,+it.bid,rate,mods))continue;
    if((it.explore||changed)&&frontWall(data.passStats,+it.bid,rate,mods))continue;
-			const known = data.xpPace?.strainByKey?.get(k);
+			const rawKnown = data.xpPace?.strainByKey?.get(k);
 			const estimate = changed || !Number.isFinite(it.strainShare)
 				? estimateMapStrainModel({ rate, effSr: (it.effSr || 0) * (rate / it.rate) ** 0.85,
 					safeSr: data.passStats?.safeSr, effDur: sec, medGains: it.medGains,
@@ -12670,8 +12918,17 @@ function buildOptimalSchedule(data, config) {
 			const chart=chartCache.get(+it.bid);
 			const modeled=chart?.heads ? physicalEstimate(it.bid,rate,data.skillDetails,true):null;
 			const prior=modeled ? clamp(modeled.share+(changed?0:it.shift||0),0,1):estimate;
+			const hadAnchor = rawKnown != null && Number.isFinite(prefs.strainLv?.[k]);
+			const known = rawKnown != null ? resolveStrengthAdjustedStrain(data, k, rawKnown, modeled, prior, curPhysAvg, prefs) : null;
+			if (rawKnown != null && !hadAnchor && curPhysAvg > 0) prefsDirty = true;
 			const fit=known==null ? forecastHeat?.(k,prior):null;
-			const share=known ?? (fit?.direct?fit.share:simulated?.share) ?? fit?.share ?? prior;
+			const rawShare=known ?? (fit?.direct?fit.share:simulated?.share) ?? fit?.share ?? prior;
+			const isMeasured = (known != null && Math.abs(known - rawKnown) < 0.005) || !!fit?.direct;
+			// Unmeasured priors omit Memory familiarity relief & private-sim differences; apply conservative cold-bias discount + live watchdog shift.
+			const fam = isMeasured ? 0 : clamp(Math.log2(1 + (Number(it.plays) || 0)) / 5, 0, 1) * clamp(memEffLv / 95, 0.25, 1.15);
+			const comfort = isMeasured || !(Number(it.avgAcc) > 97.5) ? 0 : clamp((Number(it.avgAcc) - 97.5) * 0.012, 0, 0.024);
+			const coldMargin = isMeasured ? 0 : (fit ? 0.010 : 0.022) + (fit ? 0.014 : 0.030) * fam + (fit ? 0.4 : 1) * comfort - wdShift;
+			const share = isMeasured ? rawShare : clamp(rawShare - coldMargin, 0, 1);
 			const quality=data.passStats?.quality?.get(k);
 			const past=data.passStats?.comboPassStats?.get(k);
 			if(chart?.heads && data.passStats?.charSkills && !it.explore &&
@@ -12683,9 +12940,10 @@ function buildOptimalSchedule(data, config) {
 				(changed && !past?.pass && rate>it.rate && chart?.slices && simulateChartPass(chart,rate,mods,data.passStats.charSkills,data.passStats.empCaps,5)?.status!=="pass"))continue;
 			const change = heatRate(share,genes)*active/60;
 			const drift = change - (delay + intro) / 60;
-			// Mindblock uses a 50-play rolling window (handled live by mindMultipliers[c.slot.freq]); scale cap with hours so 24h schedules don't starve primary maps.
-			const cap = Math.max(1, Math.round(scale * (sk === "memory" ? maxPerMapMemory
-				: immune ? maxPerMapImmune : maxPerMapNonImmune)));
+			// Mindblock only affects XP, never strain heat; give pure off-target thermal helpers enough headroom so Acc/Focus runs never starve of warmers.
+			const baseMapCap = !primary && guard ? Math.max(18, maxPerMapImmune * 2)
+				: (sk === "memory" ? maxPerMapMemory : immune ? maxPerMapImmune : maxPerMapNonImmune);
+			const cap = Math.max(1, Math.round(scale * baseMapCap));
 			
 			if (quality?.fails>=2 && !quality.pass) continue;
 			const confidence=quality?.weight??1;
@@ -12695,7 +12953,7 @@ function buildOptimalSchedule(data, config) {
 			const affinity = variety * confidence * density * (it.tailDecaying ? 0.58 : 1) * (autoRT && mods.includes("RT") ? 1.04 : 1) * mech;
 			const c = { it, sk, primary, immune, k, xp, cap, sec, dur,active,intro, model:modeled,origin:share,share, rate, mods, drift, change,density,
 				load:forecast && density<1 ? capNps*(1.1+Math.sqrt((1/density-1)/2)) : 0,
-				measured: known != null || !!fit?.direct, fitted: !!fit || (!changed&&it.fitted), learnedFit:!!fit && (!simulated||!!fit.direct),
+				measured: isMeasured, fitted: !!fit || (!changed&&it.fitted), learnedFit:!!fit && (!simulated||!!fit.direct),
 				uncertain:fit?.uncertain,forecastHeat, changed, value: xp * affinity * (fit?.uncertain ? .78:1) / dur };
 			(changed ? fallback : valid).push(c);
 		}
@@ -12704,15 +12962,26 @@ function buildOptimalSchedule(data, config) {
 		const choices = tested.length || !primary ? tested : fallback;
 		if (!choices.length) continue;
 		choices.sort((a, b) => b.value - a.value);
-		const shortlist = [...choices.slice(0, primary ? 48 : 8), ...valid.filter(c=>c.it.explore),
+		const shortlist = [...choices.slice(0, primary ? 48 : 12), ...valid.filter(c=>c.it.explore),
 			...(forecast && primary && choices.length>48 && choices.some(c=>c.density<1) ? choices.slice(48).sort((a,b)=>b.value/b.density-a.value/a.density).slice(0,8) : []),
-			...choices.filter(c=>c.drift>0).slice(0,primary?32:8),...choices.filter(c=>c.drift<0).slice(0,primary?32:8),
+			...choices.filter(c=>c.drift>0).slice(0,primary?32:14),...choices.filter(c=>c.drift<0).slice(0,primary?32:10),
 			...choices.slice().sort((a,b)=>a.drift/a.dur-b.drift/b.dur).slice(0,8),
 			...choices.slice().sort((a,b)=>b.drift/b.dur-a.drift/a.dur).slice(0,8)];
 		for (const c of shortlist) {
 			const id = sk + "|" + c.k;
 			if (seen.has(id)) continue;
 			seen.add(id);
+			if (c.drift > 0) {
+				const chart = chartCache.get(+c.it.bid);
+				const past = data.passStats?.comboPassStats?.get(c.k);
+				const cleanHist = !(past?.fail > 0 && (past.pass || 0) < past.fail * 3) && (!(Number(c.it.avgAcc) > 0) || Number(c.it.avgAcc) >= 94.0);
+				const overOk = !(c.model && c.model.over > 0.045);
+				const simOk = !chart?.heads || !coldCharSkills || c.it.explore ||
+					simulateChartPass(chart, c.rate, c.mods, coldCharSkills, data.passStats?.empCaps, 3)?.status === "pass";
+				c.coldSafe = Boolean(cleanHist && overOk && simOk);
+			} else {
+				c.coldSafe = true;
+			}
 			c.utility = Math.min(c.it.explore ? .92:1,c.value / choices[0].value);
 			pool.push(c);
 			if (primary) {
@@ -12721,6 +12990,7 @@ function buildOptimalSchedule(data, config) {
 			}
 		}
 	}
+	if (prefsDirty && data.characterId) saveScout(data.characterId, prefs);
 	// Multi-skill co-yield synergy (e.g. Acc+Focus double-dippers) + immune co-farm helper boost
 	if (chosen.length > 1) {
 		for (const c of pool) {
@@ -12751,11 +13021,11 @@ function buildOptimalSchedule(data, config) {
 		const nextMin=restMinutes(settled,gap,shape,genes);
 		return {settled,nextMin,deltaMin:nextMin-from};
 	};
-	const allowed = (from, t) => {
+	const allowed = (from, t, bLo = lapFloor, bHi = lapCeiling) => {
 		if (!guard) return true;
-		if (from < lo) return t.nextMin > from && t.settled < hi;
-		if (from >= hi) return t.nextMin < from && t.nextMin >= lo;
-		return t.nextMin >= lo && t.settled < hi;
+		if (from < bLo) return t.nextMin > from && t.settled <= bHi && t.settled < hi;
+		if (from > bHi) return t.nextMin < from && t.nextMin >= bLo;
+		return t.nextMin >= bLo && t.settled <= bHi && t.settled < hi;
 	};
 	const limits = new Map();
 	// A helper may not evade the selected skill's per-map limit.
@@ -12848,15 +13118,25 @@ function buildOptimalSchedule(data, config) {
 		while (recent.length && recent[0].at < now + total * 1000 - DAY_MS) dropOldest();
 		const left = budget - total;
 		const tail = clamp(1 - left / Math.min(3600, budget * 0.25), 0, 1);
-		const target = cruise + tail * (aim - cruise);
+		const effTail = laps > 1 ? tail : tail * 0.35;
+		const target = cruise + effTail * (aim - cruise);
 		let least=Infinity;
 		for (const skill of reachable) least=Math.min(least,spent[skill]);
-		const endgame = guard && left <= 2 * typical + 1 && inside(m) && (inside(start) || recovering);
+		const endgame = guard && left <= 2 * typical + 1 && inside(m) && (inLock(start) || inside(start) || recovering);
 		const finals=endgame?[]:null;
 		quota.seconds=(.15*total-quota.sec)/.85;
 		progress?.update(m);
-		const selectNext=()=>choosePlay(pool,m,left,target,tail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
-			guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota);
+		const needColdSafe = guard && m < guardLo;
+		const selectNext=()=>
+			choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
+				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
+				lapFloor,lapCeiling,aim,needColdSafe) ||
+			(needColdSafe ? choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
+				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
+				lapFloor,lapCeiling,aim,false) : null) ||
+			(guard ? choosePlay(pool,m,left,target,effTail,least,spent,reachable.length,path.length,counts.size<minUniqueMaps,
+				guard,start,lo,hi,typical,shape,genes,gap,projectedCap,capNps,mindMultipliers,finals,quota,
+				lo,hi-0.05,aim,false) : null);
 		// Re-evaluate the best option and retry if its thermal contribution changed.
 		if(endgame && progress)for(const c of pool)if(canAdd(c))progress.refresh(c);
 		let candidate=selectNext();
@@ -12873,7 +13153,8 @@ function buildOptimalSchedule(data, config) {
 			let win, cost = Infinity;
 			const consider = (a, b, end, duration) => {
 				if (Math.abs(left - duration) > 0.52 * typical) return;
-				const loss = Math.abs(end - aim) + Math.abs(left - duration) / typical
+				const seamErr = Math.max(0, aim - 2 - end) * 1.35 + Math.max(0, end - (aim + 3)) * 0.85;
+				const loss = seamErr + Math.abs(left - duration) / typical
 					- 0.08 * (a.score + (b?.score || 0));
 				if (loss < cost) { cost = loss; win = [a, b]; }
 			};
@@ -12896,23 +13177,24 @@ function buildOptimalSchedule(data, config) {
 	}
 
 	// Check every settlement and next start, including the transition between loops.
-	const inspectLoop = (seq, limit = seq.length) => {
-		let loopMin = start, elapsed = 0, exitSec = null, entered = inside(start);
+	const inspectLoop = (seq, limit = seq.length, bandCheck = inside) => {
+		let loopMin = start, elapsed = 0, exitSec = null, entered = bandCheck(start);
 		for (let i = 0; limit && elapsed < DAY_MS / 1000 && i < 30000; i++) {
 			const c = seq[i % limit], t = transition(loopMin, c);
 			const at = elapsed + c.sec + LEAD_SEC;
 			if (at > DAY_MS / 1000) break;
-			if (entered && !inside(t.settled)) { exitSec = at; break; }
-			if (entered && !inside(t.nextMin) && at + delay <= DAY_MS / 1000) { exitSec = at + delay; break; }
-			entered ||= inside(t.nextMin);
+			if (entered && !bandCheck(t.settled)) { exitSec = at; break; }
+			if (entered && !bandCheck(t.nextMin) && at + delay <= DAY_MS / 1000) { exitSec = at + delay; break; }
+			entered ||= bandCheck(t.nextMin);
 			loopMin = t.nextMin;
 			elapsed += c.dur;
 		}
 		return { exitSec, entered };
 	};
-	let { exitSec, entered } = inspectLoop(path);
+	const targetBand = inLock(start) ? inLock : inside;
+	let bandRes = inspectLoop(path, path.length, targetBand);
 	let loopTrimmed = 0;
-	if (guard && inside(start) && exitSec != null && path.length > 1) {
+	if (guard && inside(start) && bandRes.exitSec != null && path.length > 1) {
 		// Keep every represented target and at least 97% of a full plan.
 		const floor = total >= budget * 0.97 ? budget * 0.97 : total * 0.7;
 		const required = new Set(path.filter(c => c.primary).map(c => c.sk));
@@ -12922,7 +13204,7 @@ function buildOptimalSchedule(data, config) {
 		for (let cut = path.length - 1; cut > 0 && cut >= path.length - 180; cut--) {
 			duration -= path[cut].dur;
 			if (duration < floor || !required.size) break;
-			if (inspectLoop(path, cut).exitSec != null) continue;
+			if (inspectLoop(path, cut, targetBand).exitSec != null) continue;
 			const prefix = path.slice(0, cut);
 			if (new Set(prefix.filter(c => c.primary).map(c => c.sk)).size !== required.size) break;
 			selected = prefix;
@@ -12942,7 +13224,7 @@ function buildOptimalSchedule(data, config) {
 				x = t.nextMin;
 				return t.deltaMin;
 			});
-			const error = x - start;
+			const error = x - aim;
 			let best = -1, cost = Infinity;
 			for (let i = trial.length - 1; i >= 0; i--) {
 				const c = trial[i];
@@ -12957,7 +13239,7 @@ function buildOptimalSchedule(data, config) {
 			const [c] = trial.splice(best, 1);
 			duration -= c.dur;
 			if (c.primary) multiplicity.set(c.sk, multiplicity.get(c.sk) - 1);
-			if (inspectLoop(trial).exitSec == null) { selected = trial; break; }
+			if (inspectLoop(trial, trial.length, targetBand).exitSec == null) { selected = trial; break; }
 		}
 		if (selected) {
 			progress=models?thermalProgress(data,shape,genes):null;
@@ -12977,9 +13259,9 @@ function buildOptimalSchedule(data, config) {
 				progress?.update(m);c.revision=-1;progress?.refresh(c);
 				record(c, transition(m,c));
 			}
-			exitSec=inspectLoop(path).exitSec;
 		}
 	}
+	let { exitSec, entered } = inspectLoop(path, path.length, inside);
 	// Repetition after a Prestige recovery can differ from the first pass. Walk the
 	// remaining day with the resulting held levels, even for a very short queue.
 	if(progress && path.length && total<86400 && exitSec==null){
@@ -14018,6 +14300,8 @@ function PlannerTab({ data,onProfileSynced, refreshCfg, chartVersion, focusSkill
 	const [selIdx, setSelIdx] = React.useState(null);
 	const [showAllRows, setShowAllRows] = React.useState(false);
 	const [chartVer, setChartVer] = React.useState(0);
+	const [wdVer, setWdVer] = React.useState(0);
+	const watchdog = React.useMemo(() => evaluatePlaylistWatchdog(data), [data, wdVer]);
 	React.useEffect(() => { setShowAllRows(false); setSelIdx(null); }, [viewSrc, hours, targets.join(",")]);
 
 	React.useEffect(() => {
@@ -14157,7 +14441,8 @@ function PlannerTab({ data,onProfileSynced, refreshCfg, chartVersion, focusSkill
 					? `已热覆盖当前「${res.name}」(${res.count}条)· 约 2 秒后点底部播放条 ↻ 即刻生效`
 					: `已覆盖选定歌单「${res.name}」(${res.count}条)· 切换至该歌单或重启后生效`,
 			});
-			if(!notePlaylist(updated,next.entries,next.delay))setNote({ok:false,text:"已写入歌单，但本地空间不足，无法记录探索冷却。"});
+			if(!notePlaylist(updated,next.entries,next.delay,false,next))setNote({ok:false,text:"已写入歌单，但本地空间不足，无法记录探索冷却。"});
+			setWdVer((v) => v + 1);
 			onPlaylistsChanged?.();
 		} catch (e) {
 			setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
@@ -14177,7 +14462,8 @@ function PlannerTab({ data,onProfileSynced, refreshCfg, chartVersion, focusSkill
 			});
 			setNote({ ok: true, text: `已新建「${res.name}」· 重启游戏后在 By Playlist 加载` });
 			onNotifyAction?.({ title: `已新建「${res.name}」`, body: `共 ${res.count} 条排布已落盘，重启游戏生效。`, backupCode: "" });
-			if(!notePlaylist(updated,next.entries,next.delay))setNote({ok:false,text:"已写入歌单，但本地空间不足，无法记录探索冷却。"});
+			if(!notePlaylist(updated,next.entries,next.delay,false,next))setNote({ok:false,text:"已写入歌单，但本地空间不足，无法记录探索冷却。"});
+			setWdVer((v) => v + 1);
 			onPlaylistsChanged?.();
 		} catch (e) {
 			setNote({ ok: false, text: e instanceof Error ? e.message : String(e) });
@@ -14214,10 +14500,11 @@ function PlannerTab({ data,onProfileSynced, refreshCfg, chartVersion, focusSkill
 	const renderWaveSvg = () => {
 		const W = 680, H = 54;
 		const yOf = (b) => Math.round((1 - clamp(b, 0, 1)) * (H - 8) + 4);
-		const y60 = yOf(0.60), y40 = yOf(0.40);
+		const y60 = yOf(0.60), y57 = yOf(0.57), y43 = yOf(0.43), y40 = yOf(0.40);
 		if (wavePts.length < 2) {
 			return h("svg", { viewBox: `0 0 ${W} ${H}`, className: "c7-wave-svg", preserveAspectRatio: "none" },
-				h("rect", { x: 0, y: y60, width: W, height: Math.max(4, y40 - y60), fill: "rgba(245, 165, 36, 0.11)" }),
+				h("rect", { x: 0, y: y60, width: W, height: Math.max(4, y40 - y60), fill: "rgba(245, 165, 36, 0.08)" }),
+				h("rect", { x: 0, y: y57, width: W, height: Math.max(4, y43 - y57), fill: "rgba(56, 232, 214, 0.10)" }),
 			);
 		}
 		const dPath = wavePts.map((p, idx) => {
@@ -14229,9 +14516,12 @@ function PlannerTab({ data,onProfileSynced, refreshCfg, chartVersion, focusSkill
 		return h(
 			"svg",
 			{ viewBox: `0 0 ${W} ${H}`, className: "c7-wave-svg", preserveAspectRatio: "none" },
-			h("rect", { x: 0, y: y60, width: W, height: Math.max(4, y40 - y60), fill: "rgba(245, 165, 36, 0.12)" }),
-			h("line", { x1: 0, y1: y60, x2: W, y2: y60, stroke: "rgba(245, 165, 36, 0.34)", strokeDasharray: "3 3", strokeWidth: 1 }),
-			h("line", { x1: 0, y1: y40, x2: W, y2: y40, stroke: "rgba(56, 232, 214, 0.28)", strokeDasharray: "3 3", strokeWidth: 1 }),
+			h("rect", { x: 0, y: y60, width: W, height: Math.max(4, y40 - y60), fill: "rgba(245, 165, 36, 0.08)" }),
+			h("rect", { x: 0, y: y57, width: W, height: Math.max(4, y43 - y57), fill: "rgba(56, 232, 214, 0.11)" }),
+			h("line", { x1: 0, y1: y60, x2: W, y2: y60, stroke: "rgba(245, 165, 36, 0.30)", strokeDasharray: "3 3", strokeWidth: 1 }),
+			h("line", { x1: 0, y1: y57, x2: W, y2: y57, stroke: "rgba(56, 232, 214, 0.36)", strokeDasharray: "2 3", strokeWidth: 0.9 }),
+			h("line", { x1: 0, y1: y43, x2: W, y2: y43, stroke: "rgba(56, 232, 214, 0.36)", strokeDasharray: "2 3", strokeWidth: 0.9 }),
+			h("line", { x1: 0, y1: y40, x2: W, y2: y40, stroke: "rgba(245, 165, 36, 0.26)", strokeDasharray: "3 3", strokeWidth: 1 }),
 			h("path", { d: dPath, fill: "none", stroke: "#38e8d6", strokeWidth: 2, strokeLinejoin: "round", strokeLinecap: "round" }),
 			h("circle", { cx: 3, cy: yOf(wavePts[0].bar), r: 3, fill: "#f5a524" }),
 			h("circle", { cx: W - 3, cy: yOf(endPt.bar), r: 3, fill: "#38e8d6" }),
@@ -14256,6 +14546,31 @@ function PlannerTab({ data,onProfileSynced, refreshCfg, chartVersion, focusSkill
 		h(
 			"div",
 			{ className: "c7-main" },
+			watchdog.active &&
+				h(
+					"div",
+					{
+						className: "c7-wd-banner",
+						style: {
+							display: "flex", alignItems: "center", gap: "10px", padding: "8px 12px", marginBottom: "8px",
+							borderRadius: "8px", fontSize: "12px", lineHeight: 1.45,
+							background: watchdog.severity === "danger" ? "rgba(244, 63, 94, 0.13)" : watchdog.severity === "warn" ? "rgba(245, 165, 36, 0.12)" : "rgba(56, 232, 214, 0.10)",
+							border: `1px solid ${watchdog.severity === "danger" ? "rgba(244, 63, 94, 0.42)" : watchdog.severity === "warn" ? "rgba(245, 165, 36, 0.38)" : "rgba(56, 232, 214, 0.32)"}`,
+						},
+					},
+					h("div", { style: { flex: 1, minWidth: 0 } },
+						watchdog.alerts.map((a, idx) =>
+							h("div", { key: `${a.kind}-${idx}`, style: { color: a.level === "danger" ? "#fda4af" : a.level === "warn" ? "#fcd34d" : "#99f6e4" } },
+								`${a.level === "danger" ? "⚠️ " : a.level === "warn" ? "❄️ " : "✦ "}${a.text}`
+							)
+						),
+					),
+					plan.entries.length > 0 &&
+						h("button", { className: "btn btn-xs btn-primary", disabled: saving, onClick: doOverwriteActive },
+							saving ? "重编中..." : (selectedPl ? (isTargetLive ? "⚡ 一键重编热覆盖" : "⚡ 重编覆盖") : "⚡ 重编新建")
+						),
+					h("button", { className: "btn btn-xs", onClick: () => { dismissPlaylistWatchdog(data.characterId); setWdVer((v) => v + 1); } }, "忽略"),
+				),
 			h(
 				"div",
 				{ className: "c7-wave-box" },
@@ -15604,7 +15919,7 @@ function GuideModal({ onClose }) {
 				{ className: "guide-head" },
 				h(Brand7Key, null),
 				h("strong", { style: { fontSize: "14px" } }, "SKILLPILOT · CHRONO-7 战术航电指南"),
-				h("span", { className: "badge badge-new" }, "v3.1.0"),
+				h("span", { className: "badge badge-new" }, "v3.2.0"),
 				h("span", { className: "spacer" }),
 				h("button", { className: "close-btn", onClick: onClose, title: "关闭" }, h(Icon, { name: "close", size: 13 })),
 			),
@@ -19136,7 +19451,7 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 					{ className: "c7-brand" },
 					h(Brand7Key, null),
 					h("span", { className: "c7-brand-title" }, "SKILLPILOT"),
-					h("span", { className: "c7-brand-ver", title: "7K Mania 专属航电控制台" }, "7K · 3.1"),
+					h("span", { className: "c7-brand-ver", title: "7K Mania 专属航电控制台" }, "7K · 3.2"),
 					data && h("span", { className: "c7-char-tag" }, `${data.characterName || `#${data.characterId || 1}`} · ${data.totalPlays}局`),
 				),
 				h(
@@ -19157,6 +19472,17 @@ function Panel({ data, host, liveWarmup, loading, error, refreshCfg, chartVersio
 					),
 				),
 				h("span", { className: "spacer" }),
+				(() => {
+					const wd = data ? evaluatePlaylistWatchdog(data) : null;
+					if (!wd?.active) return null;
+					const lbl = wd.severity === "danger" ? "⚠️ 歌单需重编" : wd.severity === "warn" ? "❄️ 产热下移" : "✦ 倍率变动";
+					return h("button", {
+						className: `btn btn-xs ${wd.severity === "danger" ? "btn-primary" : ""}`,
+						onClick: () => setDeck("planner"),
+						title: wd.alerts.map((a) => a.text).join("\n"),
+						style: wd.severity === "warn" ? { borderColor: "rgba(245,165,36,0.5)", color: "#fcd34d" } : undefined,
+					}, lbl);
+				})(),
 				data &&
 					h(
 						"div",
@@ -20161,7 +20487,7 @@ if (refreshCfg.onPlayEnd) {
 	else if (anyHudActive() || refreshCfg?.sentinelEnabled) {
 		bootSyncTimers.push(setTimeout(() => refreshNow({ manual: false }), 2400));
 	} else dirty = true;
-	console.log(`[SkillPilot] v3.1.0 ready — 7K Mania Exclusive · CHRONO-7 Flight Deck UI (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
+	console.log(`[SkillPilot] v3.2.0 ready — 7K Mania Exclusive · CHRONO-7 Flight Deck UI (${ACTIVE_CACHE_CAP_MB}MB .osu Cache)`);
 
 	session = {
 		dispose() {
