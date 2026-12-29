@@ -4,7 +4,7 @@
 
 **专为 `oss!idle`（7K Mania 专属）打造的原生黑曜石玫红战术挂机与冲榜控制台**
 
-[![Release](https://img.shields.io/badge/release-v3.3.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
+[![Release](https://img.shields.io/badge/release-v3.4.0-f43f5e?style=flat-square&logo=github)](https://github.com/hinakayuki/oss-idle-SkillPilot/releases/latest)
 [![Auto Release CI](https://img.shields.io/github/actions/workflow/status/hinakayuki/oss-idle-SkillPilot/release.yml?branch=main&style=flat-square&label=CI%20%2F%20Release&color=10b981)](https://github.com/hinakayuki/oss-idle-SkillPilot/actions/workflows/release.yml)
 [![Rulesets](https://img.shields.io/badge/mode-7K%20Mania%20Exclusive-a855f7?style=flat-square)](#四大分区与九大战术版块)
 [![AST Safety](https://img.shields.io/badge/addonRules%20AST-0%20violations-38bdf8?style=flat-square)](#核心底层引擎特性)
@@ -17,7 +17,7 @@
 
 ## 简介
 
-**SkillPilot `v3.3.0`**，一款深度对齐 `oss!idle 1.6.1.0` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。内嵌 **官方开源 7K 逐音符 Bot 离线模拟器（`LocalMania` · AGPL-3.0）与逐局蒙特卡洛模拟**、**实测冲分 / 极限试打与角色自适应回归**、**Web Worker 可暂停后台全库建模**、**Peak `[43%, 57%]` 硬护栏 + 内部自由波动恒温编排（Memory 冷偏置补偿 + 转生/升级 XP 倍率归因与实力升温衰减看门狗）**、**离线整段 XP 回推与个人热身校准**、**SmartUpgrades 双算法成长预测**，以及 **CHRONO-7 航电控制台、全站歌单热覆盖与一键自动更新器**。
+**SkillPilot `v3.4.0`**，一款深度对齐 `oss!idle 1.6.1.0` 客户端底层物理机制的 **7K 专属**全栈战术辅助插件。内嵌 **官方开源 7K 逐音符 Bot 离线模拟器（`LocalMania` · AGPL-3.0）与逐局蒙特卡洛模拟**、**实测冲分 / 极限试打与角色自适应回归**、**Web Worker 可暂停后台全库建模**、**Peak `[43%, 57%]` 硬护栏 + 内部自由波动恒温编排（Memory 冷偏置补偿 + 转生/升级 XP 倍率归因与实力升温衰减看门狗）**、**离线整段 XP 回推与个人热身校准**、**SmartUpgrades 双算法成长预测**，以及 **CHRONO-7 航电控制台、全站歌单热覆盖与一键自动更新器**。
 
 ---
 
